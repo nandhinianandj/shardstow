@@ -1,0 +1,22 @@
+pub mod cache;
+pub mod catalog;
+pub mod codec;
+pub mod error;
+pub mod export;
+pub mod frame;
+pub mod media;
+pub mod stream;
+pub mod vault;
+
+#[cfg(any(test, feature = "test-util"))]
+pub mod mock;
+
+pub use cache::{ChapterCache, ChapterKey};
+pub use catalog::{BookRecord, Catalog, ChapterRecord};
+pub use codec::{BoxStream, CodecRegistry, ColdCodec, RawCodec};
+pub use error::{CodecError, CoreError};
+pub use export::{export_book, export_book_parallel_path, ExportFormat};
+pub use frame::{build_frame, manifest_id_from_bytes, split_frame, CodecId, FrameFlags, FrameHeader, FRAME_MAGIC, HEADER_LEN};
+pub use media::{MediaEntry, MediaPack};
+pub use stream::{collect_verified_bytes, VerifiedChapterStream};
+pub use vault::{VaultReader, VaultWriter};

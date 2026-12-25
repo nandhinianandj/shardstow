@@ -1,0 +1,24 @@
+# Rust build artifacts
+/target/
+**/target/
+
+# Gate 0 benchmark environments, caches, vendor repos, and large corpora
+/bench/.venv/
+/bench/.cache/
+/bench/vendor/
+/bench/corpora/*
+!/bench/corpora/manifest.json
+/bench/results/work/
+
+# Encoder isolated cu124 venv and trained artifacts
+/encoder/.venv/
+/encoder/artifacts/
+
+# Local test bundles
+/dist/
+
+# OS / editor artifacts
+.DS_Store
+*.swp
+__pycache__/
+*.pyc

@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">pocketlib</string>
+    <string name="app_subtitle">Offline .nlib Vault Reader &amp; Checkout</string>
+    <string name="status_no_vault">No vault loaded. Load the bundled demo or import a vault folder.</string>
+    <string name="status_vault_loaded">%1$d book(s) · Codecs: %2$s · %3$d ms</string>
+    <string name="status_search_timed">%1$d result(s) in %2$d ms</string>
+    <string name="status_exported_timed">Exported %1$s (%2$d KB) in %3$d ms</string>
+    <string name="status_chapter_timed">Verified %1$d chars in %2$d ms</string>
+    <string name="status_importing">Importing vault folder…</string>
+    <string name="status_loading_demo">Loading bundled demo vault…</string>
+    <string name="btn_load_demo">Load Demo Vault</string>
+    <string name="btn_import_vault">Import Vault Folder</string>
+    <string name="search_hint">Search title, author, tag, or TOC…</string>
+    <string name="btn_search">Search</string>
+    <string name="no_results">No matching books in catalog.</string>
+    <string name="book_by">by %1$s</string>
+    <string name="book_tags">Tags: %1$s</string>
+    <string name="chapters_heading">Chapters</string>
+    <string name="btn_open_epub">Open .epub in e-reader</string>
+    <string name="btn_open_md">Open .md in reader</string>
+    <string name="status_exporting">Exporting &amp; verifying CRC32…</string>
+    <string name="status_loading_chapter">Decoding &amp; verifying CRC32…</string>
+    <string name="btn_font_smaller">A−</string>
+    <string name="btn_font_larger">A+</string>
+    <string name="chooser_open_book">Open with e-reader</string>
+    <string name="err_no_reader">No app installed to open this file type. Exported to cache: %1$s</string>
+    <string name="err_open_vault">Failed to open vault: %1$s</string>
+    <string name="err_import_failed">Import failed: %1$s</string>
+    <string name="err_export_failed">Export failed: %1$s</string>
+    <string name="err_read_failed">Chapter read failed: %1$s</string>
+    <string name="err_demo_missing">Bundled demo vault not found in APK assets.</string>
+    <string name="err_vault_files_missing">Selected folder does not contain catalog.redb and vault.nlib.</string>
+    <string name="footer_note">Read &amp; annotate exported files in KOReader, Obsidian, or your preferred app.</string>
+</resources>

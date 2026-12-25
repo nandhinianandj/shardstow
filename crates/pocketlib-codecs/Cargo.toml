@@ -1,0 +1,23 @@
+[package]
+name = "pocketlib-codecs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Feature-gated CPU codecs for pocketlib / .nlib (zero GPU/CUDA deps)"
+
+[features]
+default = ["zstd-dict"]
+zstd-dict = ["dep:zstd"]
+codec-fot = ["zstd-dict"]
+codec-ilogs = []
+codec-nacrith = []
+full-cpu = ["zstd-dict", "codec-fot", "codec-ilogs", "codec-nacrith"]
+
+[dependencies]
+bytes.workspace = true
+futures-util.workspace = true
+pocketlib-core.workspace = true
+zstd = { workspace = true, optional = true }
+
+[build-dependencies]
+cc = "1"

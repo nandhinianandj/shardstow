@@ -1,0 +1,1414 @@
+{
+  "gutenberg_100mb": {
+    "path": "corpora/gutenberg_100mb.txt",
+    "bytes": 100000000,
+    "sha256": "d6de35092c971cbee986b8c01919d0f46bce4cf7c21244ad82918fb4895ba2ea",
+    "chapters_20kb": [
+      {
+        "index": 0,
+        "offset": 66,
+        "length": 20480,
+        "sha256": "fd6c07ae5cf4980f7538077c2046ef8e815da0e4748421486f0ba082e6e04627"
+      },
+      {
+        "index": 1,
+        "offset": 5262682,
+        "length": 20480,
+        "sha256": "c132cdcba7c0e2b68693c93183031dc300ae170b7b3a17314ca6ff1379800882"
+      },
+      {
+        "index": 2,
+        "offset": 10524962,
+        "length": 20480,
+        "sha256": "b25d3a126103ec678ae1ead7a4c1a76490eefa67234057a0ab6019ce26d25166"
+      },
+      {
+        "index": 3,
+        "offset": 15787368,
+        "length": 20480,
+        "sha256": "30876bd6011603a007a627fad43eeb2684f810ee6621b198567aac70ca2d5844"
+      },
+      {
+        "index": 4,
+        "offset": 21055667,
+        "length": 20480,
+        "sha256": "6c64160ac02c050743f272c70c50adf846e7c514be6fca9536b973e3ef01db33"
+      },
+      {
+        "index": 5,
+        "offset": 26310400,
+        "length": 20480,
+        "sha256": "fed3f53009b056e601785e07cc35d34f5750643fcabdb33f1370ff73032bd643"
+      },
+      {
+        "index": 6,
+        "offset": 31572480,
+        "length": 20480,
+        "sha256": "fa1c5d97767a9e301dcd92f8258ed14449735dfce2e9db63f4e94d9ab286f61d"
+      },
+      {
+        "index": 7,
+        "offset": 36834560,
+        "length": 20480,
+        "sha256": "26c891e97cc68d81c4dcbb45fb22847fa41965e482986b953e0ae5efd0de715a"
+      },
+      {
+        "index": 8,
+        "offset": 42096640,
+        "length": 20480,
+        "sha256": "a5acb58f351dc769f2ecba3699bb3293bfb0df7950257b1458acc67639c1132b"
+      },
+      {
+        "index": 9,
+        "offset": 47358720,
+        "length": 20480,
+        "sha256": "704814b0137a7036c6118b194066bee4c46708139f14ae0b1707f7a6e2c51312"
+      },
+      {
+        "index": 10,
+        "offset": 52621005,
+        "length": 20480,
+        "sha256": "6b78a02cbf59a7aa18e10fbb858acc64f5944b6b97200e9d346b39dc2a477c11"
+      },
+      {
+        "index": 11,
+        "offset": 57882967,
+        "length": 20480,
+        "sha256": "768c4a45d96b5b81ba7acffca656b20b8305dfa5539b16222a287f0cc84e16f0"
+      },
+      {
+        "index": 12,
+        "offset": 63145491,
+        "length": 20480,
+        "sha256": "9462f46dabb404fd1b577ff03e840e65df6f494af703fe81ce5ca38b6afa55c3"
+      },
+      {
+        "index": 13,
+        "offset": 68409456,
+        "length": 20480,
+        "sha256": "1b57b765cde851deb35d9cdc7f94ca364325d490abf5f1aae14a0664a6ef54d6"
+      },
+      {
+        "index": 14,
+        "offset": 73673331,
+        "length": 20480,
+        "sha256": "e0897826dc5d9fa252293427daf7f6742d51660f4ec5bedc1e0edd9b5b010713"
+      },
+      {
+        "index": 15,
+        "offset": 78931200,
+        "length": 20480,
+        "sha256": "e5025054c342e6fc8c71bf313b3ba78d3c075f1ae6ac90b3fca778caa154fbf6"
+      },
+      {
+        "index": 16,
+        "offset": 84193280,
+        "length": 20480,
+        "sha256": "413498cf067a2e5d2bc228b774fdd8d680b55ffa651f05cadf896bc1b483ab38"
+      },
+      {
+        "index": 17,
+        "offset": 89458718,
+        "length": 20480,
+        "sha256": "d884ca370b39a77e49687bb739ecaf4196cd70a0606b14925b0379713c5ffcfa"
+      },
+      {
+        "index": 18,
+        "offset": 94725363,
+        "length": 20480,
+        "sha256": "b54206bb407b5264bc801b013a0f60ae54a3039b3837ba2f69475f1fa72437d8"
+      },
+      {
+        "index": 19,
+        "offset": 99979520,
+        "length": 20480,
+        "sha256": "ef751a5e001b2a7950baf5fd0ecc7e8eb02f3ed5095e9899a8c6103aa8c900fb"
+      }
+    ],
+    "sources": []
+  },
+  "messy_100mb": {
+    "path": "corpora/messy_100mb.md",
+    "bytes": 100000000,
+    "sha256": "5bc03258df69bc0ef5939d78c15d74e77d2ad2777fae02a1c4f194994216d7a0",
+    "chapters_20kb": [
+      {
+        "index": 0,
+        "offset": 1,
+        "length": 20480,
+        "sha256": "bfb26781e78ca67986e4750e0ec4fbbdfaa236c5c808bb1017d3982518dab0f0"
+      },
+      {
+        "index": 1,
+        "offset": 5262452,
+        "length": 20480,
+        "sha256": "65e936d7b9113b0e7747adc0201bcf6e93926582f00ade1dfe3ca5f1ccac02ed"
+      },
+      {
+        "index": 2,
+        "offset": 10526561,
+        "length": 20480,
+        "sha256": "28b0ca303443b28eea8cd6bbdb392f816ab081376288f4c483b08d44ed1d290c"
+      },
+      {
+        "index": 3,
+        "offset": 15788027,
+        "length": 20480,
+        "sha256": "df8048ddc555aa4a934530f7c650f420601cfd815d0f8230192b6c5bd7ac6645"
+      },
+      {
+        "index": 4,
+        "offset": 21048320,
+        "length": 20480,
+        "sha256": "086de0d9accb77843d5fb0fa35a02a01f06231ace3948f7d690c01e9c6f8de07"
+      },
+      {
+        "index": 5,
+        "offset": 26310408,
+        "length": 20480,
+        "sha256": "2e8dfc0b45bb2b6854f8781e5a12d3054ab643a82f2980dee7fdfd2a67a1e932"
+      },
+      {
+        "index": 6,
+        "offset": 31572778,
+        "length": 20480,
+        "sha256": "5d1397b104766fc1123b90f29ea83e549e2782da6918a11eb2136a8c0ca05f91"
+      },
+      {
+        "index": 7,
+        "offset": 36834560,
+        "length": 20480,
+        "sha256": "dabe2106191336f61ea3433135901bae05a4c6f10b68cfff2541062277f76025"
+      },
+      {
+        "index": 8,
+        "offset": 42101710,
+        "length": 20480,
+        "sha256": "066233aae62b152749968d74b5b8f57065aa1297e049ba80aa6d7d6b3dd350a4"
+      },
+      {
+        "index": 9,
+        "offset": 47358720,
+        "length": 20480,
+        "sha256": "5444a090343ad63b564d7810777b5dd1a8a8ca9f3e3f24faffbaabfad86c6954"
+      },
+      {
+        "index": 10,
+        "offset": 52622914,
+        "length": 20480,
+        "sha256": "6d094ccdcafaa7a06127dce124759f3a9b53a672bedbadac956312909f7c0f27"
+      },
+      {
+        "index": 11,
+        "offset": 57882880,
+        "length": 20480,
+        "sha256": "e75f8d7e10b7b8678b0703eddc93c254075b31990e3e952e2492353f15be9134"
+      },
+      {
+        "index": 12,
+        "offset": 63144960,
+        "length": 20480,
+        "sha256": "be13f57f295ff80ed83847d3f1c3195d3514f3e6b32a10ec89bba34a1cb6ec5f"
+      },
+      {
+        "index": 13,
+        "offset": 68409871,
+        "length": 20480,
+        "sha256": "6230f287f2a4839c163dc1eeeacb1c31e9c19567b44bf49404a003532c6b83af"
+      },
+      {
+        "index": 14,
+        "offset": 73669120,
+        "length": 20480,
+        "sha256": "314d1a5fd64fbc87dc4855b55bb72ad1c6577493e67547d3ab44c6a1050fc082"
+      },
+      {
+        "index": 15,
+        "offset": 78931789,
+        "length": 20480,
+        "sha256": "86083f321aa86124b84249131353abd7c7d7cdc32d9b16b1979e8ffec6c273da"
+      },
+      {
+        "index": 16,
+        "offset": 84193914,
+        "length": 20480,
+        "sha256": "7f8525f5f16875b58c36842a3362bee3b40cb649d6efae3bd062303d1d568a30"
+      },
+      {
+        "index": 17,
+        "offset": 89456542,
+        "length": 20480,
+        "sha256": "a2716640072f855cdf7b6b25e01a85bb84d95c7b73207185e2162c684e4012b4"
+      },
+      {
+        "index": 18,
+        "offset": 94717440,
+        "length": 20480,
+        "sha256": "700806f20f439a09f170426ae3e1632a312b324fe04414788e7cba5c1f9baece"
+      },
+      {
+        "index": 19,
+        "offset": 99979520,
+        "length": 20480,
+        "sha256": "dda65c82f478281372d2055e96977e73b6e3e04f8a2a60a401c82d86692f0286"
+      }
+    ],
+    "sources": [
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1706.03762",
+        "bytes": 39984
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1810.04805",
+        "bytes": 64972
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2005.14165",
+        "bytes": 240361
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2302.13971",
+        "bytes": 89298
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2307.09288",
+        "bytes": 262916
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2203.15556",
+        "bytes": 98622
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2106.09685",
+        "bytes": 84041
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1512.03385",
+        "bytes": 60219
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1409.1556",
+        "bytes": 55815
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1409.0473",
+        "bytes": 51227
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1505.04597",
+        "bytes": 19962
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1607.06450",
+        "bytes": 47080
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1707.06347",
+        "bytes": 27620
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1910.10683",
+        "bytes": 210802
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2010.11929",
+        "bytes": 68143
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2103.00020",
+        "bytes": 227011
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2201.11903",
+        "bytes": 137565
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2210.03629",
+        "bytes": 111263
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2305.10601",
+        "bytes": 68268
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2310.06825",
+        "bytes": 25073
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2402.17764",
+        "bytes": 23990
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2404.14219",
+        "bytes": 57296
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2412.19437",
+        "bytes": 153991
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2501.12948",
+        "bytes": 237081
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2505.09388",
+        "bytes": 116857
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1301.3781",
+        "bytes": 39120
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1412.6980",
+        "bytes": 43662
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1502.03167",
+        "bytes": 46359
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1503.02531",
+        "bytes": 34246
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1602.07868",
+        "bytes": 35775
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1704.04861",
+        "bytes": 36063
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1803.08494",
+        "bytes": 48460
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1901.02860",
+        "bytes": 88400
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1907.11692",
+        "bytes": 49499
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1909.08583",
+        "bytes": 84056
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2001.08361",
+        "bytes": 90130
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2004.04906",
+        "bytes": 56556
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2006.11239",
+        "bytes": 57802
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2104.08663",
+        "bytes": 95822
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2112.10752",
+        "bytes": 102548
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2204.02311",
+        "bytes": 292942
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2205.14135",
+        "bytes": 116879
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2208.01618",
+        "bytes": 71505
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2212.09748",
+        "bytes": 57060
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2304.08485",
+        "bytes": 91564
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2305.18290",
+        "bytes": 94658
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2309.06180",
+        "bytes": 83185
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2312.00752",
+        "bytes": 138633
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2401.04088",
+        "bytes": 32469
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2405.04434",
+        "bytes": 118213
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2407.21783",
+        "bytes": 359558
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2408.03314",
+        "bytes": 93150
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1207.0580",
+        "bytes": 44999
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1312.6114",
+        "bytes": 42418
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1406.2661",
+        "bytes": 29392
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1506.02640",
+        "bytes": 42735
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1603.05027",
+        "bytes": 37673
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1609.04747",
+        "bytes": 38289
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1611.07004",
+        "bytes": 66224
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1703.06870",
+        "bytes": 62250
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1710.10903",
+        "bytes": 44261
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1802.05365",
+        "bytes": 56022
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1806.01261",
+        "bytes": 326152
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1809.11096",
+        "bytes": 76130
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1904.10509",
+        "bytes": 36463
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1906.08237",
+        "bytes": 57735
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1908.10084",
+        "bytes": 44656
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1911.02116",
+        "bytes": 48482
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2002.05202",
+        "bytes": 12468
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2006.03654",
+        "bytes": 68350
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2009.06732",
+        "bytes": 108819
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2012.14908",
+        "bytes": 45444
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2101.03961",
+        "bytes": 102103
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2102.02888",
+        "bytes": 65378
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2105.01601",
+        "bytes": 56034
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2108.07258",
+        "bytes": 862647
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2110.02861",
+        "bytes": 71465
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2111.09883",
+        "bytes": 66498
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2202.05262",
+        "bytes": 112110
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2206.04615",
+        "bytes": 399845
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2207.00112",
+        "bytes": 45411
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2209.07645",
+        "bytes": 74243
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2211.09110",
+        "bytes": 664653
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2301.13688",
+        "bytes": 70957
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2303.08774",
+        "bytes": 288589
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2306.05685",
+        "bytes": 88324
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2308.12966",
+        "bytes": 60120
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2311.05632",
+        "bytes": 38420
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2402.03300",
+        "bytes": 86005
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2403.05530",
+        "bytes": 427270
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2406.04692",
+        "bytes": 49391
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2409.12191",
+        "bytes": 115203
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2410.01105",
+        "bytes": 41804
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2411.04997",
+        "bytes": 71503
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1003.4083",
+        "bytes": 24130
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "0909.2564",
+        "bytes": 20121
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1105.5150",
+        "bytes": 17599
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1206.5538",
+        "bytes": 197198
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1308.0850",
+        "bytes": 93254
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1402.1892",
+        "bytes": 39230
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1511.06434",
+        "bytes": 36138
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1605.07648",
+        "bytes": 39010
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1706.02515",
+        "bytes": 246586
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1807.03748",
+        "bytes": 42476
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1905.11946",
+        "bytes": 44615
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2003.10555",
+        "bytes": 65908
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2007.14062",
+        "bytes": 132061
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2104.09864",
+        "bytes": 45820
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2106.15928",
+        "bytes": 20660
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2203.02155",
+        "bytes": 184527
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2205.01068",
+        "bytes": 93049
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2206.07682",
+        "bytes": 95049
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2210.17323",
+        "bytes": 57169
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2302.06675",
+        "bytes": 103092
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2305.14314",
+        "bytes": 88522
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2307.08691",
+        "bytes": 41812
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2310.11511",
+        "bytes": 106710
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2401.10020",
+        "bytes": 68169
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2404.08819",
+        "bytes": 71077
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2407.10671",
+        "bytes": 85475
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2408.14837",
+        "bytes": 58634
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2410.15035",
+        "bytes": 68249
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2502.01246",
+        "bytes": 48395
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2503.01937",
+        "bytes": 42940
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2504.04724",
+        "bytes": 20390
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1602.03837",
+        "bytes": 75618
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1906.11238",
+        "bytes": 113230
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "gr-qc/9908018",
+        "bytes": 48953
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "hep-th/9711200",
+        "bytes": 51335
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "quant-ph/9508027",
+        "bytes": 85541
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "math/0211159",
+        "bytes": 87749
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "math/0303109",
+        "bytes": 68441
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "cs/0109001",
+        "bytes": 143752
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "astro-ph/9812133",
+        "bytes": 128587
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "cond-mat/0501577",
+        "bytes": 28941
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1102.0183",
+        "bytes": 31567
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1304.2640",
+        "bytes": 22772
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1509.02971",
+        "bytes": 47703
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1610.02357",
+        "bytes": 29431
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1709.01507",
+        "bytes": 68833
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1801.07698",
+        "bytes": 101938
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1804.02767",
+        "bytes": 23737
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1812.04948",
+        "bytes": 50710
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1902.06720",
+        "bytes": 81095
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1903.07785",
+        "bytes": 36862
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "1912.01703",
+        "bytes": 40331
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2002.08909",
+        "bytes": 51227
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2005.09002",
+        "bytes": 68329
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2008.05749",
+        "bytes": 43909
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2011.09474",
+        "bytes": 141201
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2103.14030",
+        "bytes": 68761
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2107.03374",
+        "bytes": 156306
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2109.01652",
+        "bytes": 147154
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2112.07522",
+        "bytes": 70721
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2201.07231",
+        "bytes": 103635
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2203.11171",
+        "bytes": 91717
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2204.06745",
+        "bytes": 130674
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2206.14858",
+        "bytes": 123046
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2209.14734",
+        "bytes": 67965
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2211.11559",
+        "bytes": 49212
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2301.00234",
+        "bytes": 105614
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2303.12712",
+        "bytes": 511128
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2304.12210",
+        "bytes": 207698
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2306.11644",
+        "bytes": 76046
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2308.04079",
+        "bytes": 81043
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2309.17453",
+        "bytes": 72716
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2310.16944",
+        "bytes": 45159
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2311.12351",
+        "bytes": 173931
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2401.14196",
+        "bytes": 68084
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2402.13224",
+        "bytes": 35362
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2403.14624",
+        "bytes": 149335
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2405.16406",
+        "bytes": 78552
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2406.11838",
+        "bytes": 57068
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2408.00714",
+        "bytes": 156120
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2409.04464",
+        "bytes": 25366
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2411.01580",
+        "bytes": 84862
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2412.06769",
+        "bytes": 57985
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2501.00663",
+        "bytes": 110390
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2502.11185",
+        "bytes": 30734
+      },
+      {
+        "kind": "arxiv_pdf_md",
+        "id": "2503.09516",
+        "bytes": 102119
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 100,
+        "bytes": 5587613
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 2600,
+        "bytes": 3389766
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 135,
+        "bytes": 3316341
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 1184,
+        "bytes": 2730893
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 2701,
+        "bytes": 1287733
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 1260,
+        "bytes": 1065761
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 1400,
+        "bytes": 1041110
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 145,
+        "bytes": 1838363
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 1342,
+        "bytes": 749221
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 766,
+        "bytes": 2001295
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 28054,
+        "bytes": 2009044
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 2554,
+        "bytes": 1216621
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 996,
+        "bytes": 2357353
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 3207,
+        "bytes": 1299934
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 3300,
+        "bytes": 2238745
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 1228,
+        "bytes": 956434
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 345,
+        "bytes": 871775
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 1661,
+        "bytes": 595787
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 1399,
+        "bytes": 2030515
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 731,
+        "bytes": 1664483
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 732,
+        "bytes": 1840741
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 733,
+        "bytes": 1552143
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 734,
+        "bytes": 1731819
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 735,
+        "bytes": 1630659
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 736,
+        "bytes": 1465664
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 4280,
+        "bytes": 1296978
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 1023,
+        "bytes": 2007374
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 1079,
+        "bytes": 1099626
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 6593,
+        "bytes": 2063761
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 2300,
+        "bytes": 1879488
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 815,
+        "bytes": 1134635
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 816,
+        "bytes": 875180
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 1468,
+        "bytes": 1390758
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 2435,
+        "bytes": 537117
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 2612,
+        "bytes": 1546167
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 674,
+        "bytes": 4258800
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 1564,
+        "bytes": 1267993
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 10800,
+        "bytes": 3346022
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 1375,
+        "bytes": 376485
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 1719,
+        "bytes": 164899
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 7142,
+        "bytes": 1199841
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 1710,
+        "bytes": 65651
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 2707,
+        "bytes": 936067
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 8800,
+        "bytes": 660152
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 1497,
+        "bytes": 1220495
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 3600,
+        "bytes": 3072484
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 4300,
+        "bytes": 1554901
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 1251,
+        "bytes": 918609
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 1252,
+        "bytes": 1046464
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 2383,
+        "bytes": 1595064
+      },
+      {
+        "kind": "gutenberg_epub_md",
+        "id": 98,
+        "bytes": 819530
+      }
+    ]
+  }
+}

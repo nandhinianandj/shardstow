@@ -1,0 +1,27 @@
+{
+  "app": {
+    "title": "pocketlib",
+    "subtitle": "Offline Neural E-Book Vault Previewer"
+  },
+  "search": {
+    "placeholder": "Search title, author, tag, or chapter TOC...",
+    "submit": "Search",
+    "no_results": "No matching books in catalog.",
+    "result_count": "{count} book(s)"
+  },
+  "book": {
+    "by_prefix": "by",
+    "chapters_heading": "Chapters",
+    "export_md": "Checkout .md",
+    "export_epub": "Checkout .epub",
+    "chapter_prefix": "Chapter"
+  },
+  "errors": {
+    "not_found": "Requested item was not found.",
+    "invalid_format": "Supported export formats are md and epub.",
+    "stream_error": "Failed to read or verify chapter stream."
+  },
+  "footer": {
+    "note": "Read and annotate exported files in KOReader, Obsidian, or your preferred reader."
+  }
+}

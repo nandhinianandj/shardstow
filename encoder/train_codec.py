@@ -25,7 +25,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 
-from plm_codec import CDF_TOTAL, PlmConfig, save_plm1
+from plm_codec import CDF_TOTAL, PlmBatchedEncoder, PlmConfig, save_plm1
 
 
 def check_cuda_env() -> dict[str, Any]:
@@ -220,33 +220,17 @@ def _quant_per_channel_linear(
     return w_i8, mult, shift
 
 
-def export_plm1_from_torch(
+def _build_plm1_tensors(
     model: CompactQwen3,
     cfg: PlmConfig,
-    calib_ids: torch.Tensor,
-    out_dir: Path,
-) -> tuple[str, int]:
-    """Calibrate activation scales on `calib_ids` and bake exact PLM1 integer weights + LUTs."""
-    model.eval()
-    device = next(model.parameters()).device
-
-    # Measure layer input activation RMS/max scales via forward pass on a small calibration batch
-    act_scale = 0.02  # typical normalized INT8 scale: real = q * scale (q in [-127, 127])
-    with torch.no_grad():
-        emb_max = float(model.embed.weight.abs().max().item())
-        emb_scale = max(emb_max / 127.0, 1e-6)
-        # Estimate hidden RMS scale after final norm
-        x = model.embed(calib_ids.to(device))
-        for layer in model.layers:
-            x = layer(x, model.cos[:, :, :x.shape[1], :].to(x.dtype), model.sin[:, :, :x.shape[1], :].to(x.dtype))
-        logits_fp = model.head(model.final_norm(x))
-        logit_std = float(logits_fp.float().std().item())
-        _ = logit_std
-
-    # Bake deterministic LUTs (never computed at runtime in Rust!)
-    half = cfg.head_dim // 2
+    res_scale: float,
+    logit_span_real: float,
+) -> tuple[PlmConfig, dict[str, np.ndarray]]:
+    """Quantize `model` weights/LUTs into PLM1 tensors for a given `(res_scale, logit_span_real)`."""
+    export_cfg = PlmConfig(**cfg.__dict__)
+    half = export_cfg.head_dim // 2
     inv_freq = 1.0 / (10000.0 ** (np.arange(0, half, dtype=np.float64) / half))
-    pos = np.arange(cfg.max_seq_len, dtype=np.float64)[:, None]
+    pos = np.arange(export_cfg.max_seq_len, dtype=np.float64)[:, None]
     freqs = pos * inv_freq[None, :]
     rope_cos = np.clip(np.rint(np.cos(freqs) * (1 << 14)), -16384, 16384).astype(np.int16)
     rope_sin = np.clip(np.rint(np.sin(freqs) * (1 << 14)), -16384, 16384).astype(np.int16)
@@ -258,34 +242,27 @@ def export_plm1_from_torch(
     silu_vals = xs / (1.0 + np.exp(-xs))
     silu_lut = np.clip(np.rint(silu_vals * 32.0), -127, 127).astype(np.int8)
 
-    # Quantize embeddings & LM head (choose fixed common scale for residual stream)
-    res_scale = max(emb_scale, act_scale)
-    embed_w = np.clip(np.rint(model.embed.weight.detach().cpu().float().numpy() / res_scale), -127, 127).astype(np.int8)
+    embed_w = np.clip(
+        np.rint(model.embed.weight.detach().cpu().float().numpy() / res_scale), -127, 127
+    ).astype(np.int8)
     head_fp = model.head.weight.detach().cpu().float().numpy()
     head_max = max(float(np.abs(head_fp).max()), 1e-6)
     head_scale = head_max / 127.0
     head_w = np.clip(np.rint(head_fp / head_scale), -127, 127).astype(np.int8)
 
-    # Choose norm_shift = 20 + 12 = 32 so gamma_q12=4096 (1.0) maps rms=1.0 -> q_out=1.0*norm_q_scale
-    # Specifically, int_rms_norm outputs: y_i = clamp(x_i * (2^20 / rms(x_i8)) * gamma_q12 >> norm_shift)
-    # Setting gamma_q12 = round(w * 4096) and norm_shift = 27 means normalized RMS(y_i) ≈ 32 (great dynamic range inside [-127,127]!)
     norm_shift = 27
     norm_target_q = 32.0  # RMS(y_i8) ≈ 32 -> real = y_i8 * (1/32)
     norm_in_scale = 1.0 / norm_target_q
 
-    cfg.norm_shift = norm_shift
-    # q_rot, k_rot have RMS ~32 -> scaled dot-product real = dot / (32 * 32 * sqrt(head_dim)).
-    # With attn_exp_lut[d] = exp(-d / 16), pick attn_shift so 16 score units ≈ 1.0 real unit.
-    attn_denom_pow2 = round(math.log2(32.0 * 32.0 * math.sqrt(cfg.head_dim) / 16.0))
-    cfg.attn_shift = max(4, min(14, attn_denom_pow2))
-    # Compute integer logit scale for CDF-24 exp LUT: real logit = int_logit * head_scale * norm_in_scale
-    # delta_shifted = (max_l - l) >> logit_shift; want exp(-delta_shifted / cdf_exp_div) = exp(-real_delta)
-    # => real_delta = delta_shifted * (2^logit_shift * head_scale * norm_in_scale)
+    export_cfg.norm_shift = norm_shift
+    attn_denom_pow2 = round(math.log2(32.0 * 32.0 * math.sqrt(export_cfg.head_dim) / 16.0))
+    export_cfg.attn_shift = max(4, min(14, attn_denom_pow2))
+
+    # Calibrate logit_shift so the 256-entry cdf_exp_lut covers logit_span_real without tail clipping.
     logit_scale_real = head_scale * norm_in_scale
-    # Pick logit_shift so 1 step in delta_shifted ≈ 1/16 nat (16 steps = 1.0 nat, 255 steps ≈ 16 nats!)
-    target_step = 1.0 / 16.0
-    l_shift = max(0, min(12, int(round(math.log2(max(target_step / max(logit_scale_real, 1e-8), 1.0))))))
-    cfg.logit_shift = l_shift
+    step_real = max(logit_span_real / 240.0, 1.0 / 16.0)
+    l_shift = max(0, min(12, int(math.ceil(math.log2(max(step_real / max(logit_scale_real, 1e-8), 1.0))))))
+    export_cfg.logit_shift = l_shift
     real_per_step = logit_scale_real * (1 << l_shift)
     cdf_exp_lut = np.maximum(
         1,
@@ -330,9 +307,141 @@ def export_plm1_from_torch(
         w, m, sh = _quant_per_channel_linear(blk.down.weight.detach().cpu().float().numpy(), 1.0 / 8.0, res_scale)
         tensors[f"{p}.down_w"], tensors[f"{p}.down_m"], tensors[f"{p}.down_sh"] = w, m, sh
 
+    return export_cfg, tensors
+
+
+def _eval_int8_nll(
+    export_cfg: PlmConfig,
+    tensors: dict[str, np.ndarray],
+    calib_batches: list[list[int]],
+    device: str,
+) -> float:
+    """Measure exact integer CDF-24 cross-entropy (nats/token) on `calib_batches`."""
+    enc = PlmBatchedEncoder(export_cfg, tensors, device=device)
+    lut = tensors["cdf_exp_lut"].astype(np.float64)
+    lsh = export_cfg.logit_shift
+    rnd = (1 << (lsh - 1)) if lsh > 0 else 0
+    total_nll = 0.0
+    total_tok = 0
+    for seq in calib_batches:
+        if len(seq) < 2:
+            continue
+        in_ids = [0] + seq[:-1]
+        il = enc.prefill_chunk_logits(in_ids)
+        mx = il.max(axis=1, keepdims=True)
+        dr = np.clip(((mx - il) + rnd) >> lsh, 0, 255)
+        pr = lut[dr]
+        pr = pr / pr.sum(axis=1, keepdims=True)
+        tok_p = np.maximum(pr[np.arange(len(seq)), seq], 1e-12)
+        total_nll += float(-np.log(tok_p).sum())
+        total_tok += len(seq)
+    return total_nll / max(1, total_tok)
+
+
+def export_plm1_from_torch(
+    model: CompactQwen3,
+    cfg: PlmConfig,
+    calib_ids: torch.Tensor,
+    out_dir: Path,
+) -> tuple[str, int, PlmConfig, dict[str, float]]:
+    """Calibrate `(res_scale, logit_shift)` on `calib_ids` and bake exact PLM1 integer weights + LUTs."""
+    model.eval()
+    device = next(model.parameters()).device
+    dev_str = device.type
+
+    # Measure residual activation range across all layers + FP logit span (avoids ±127 residual clipping).
+    with torch.no_grad():
+        emb_max = float(model.embed.weight.abs().max().item())
+        c_dev = calib_ids.to(device)
+        x = model.embed(c_dev)
+        res_p99 = [float(x.float().abs().quantile(0.99).item())]
+        res_p995 = [float(x.float().abs().quantile(0.995).item())]
+        res_p999 = [float(x.float().abs().quantile(0.999).item())]
+        res_max = [float(x.float().abs().max().item())]
+        t_len = x.shape[1]
+        cos_s = model.cos[:, :, :t_len, :].to(x.dtype)
+        sin_s = model.sin[:, :, :t_len, :].to(x.dtype)
+        for layer in model.layers:
+            x = layer(x, cos_s, sin_s)
+            xf = x.float().abs()
+            res_p99.append(float(xf.quantile(0.99).item()))
+            res_p995.append(float(xf.quantile(0.995).item()))
+            res_p999.append(float(xf.quantile(0.999).item()))
+            res_max.append(float(xf.max().item()))
+        logits_fp = model.head(model.final_norm(x)).float()
+        span = (logits_fp.amax(dim=-1) - logits_fp.amin(dim=-1))
+        logit_span_real = float(span.quantile(0.995).item())
+
+    # Search candidate residual full-scale ranges (real value mapped to ±127) via exact INT8 NLL.
+    cand_reals = sorted({
+        round(max(emb_max, 2.54), 3),
+        round(max(res_p99), 3),
+        round(max(res_p995), 3),
+        round(max(res_p999), 3),
+        round(max(res_max), 3),
+        round(max(res_p99) * 1.5, 3),
+        round(max(res_p995) * 1.5, 3),
+        round(max(res_p995) * 2.0, 3),
+    })
+    calib_batches = [row.tolist() for row in calib_ids[:2].cpu()]
+    best_nll = float("inf")
+    best_res_real = cand_reals[0]
+    best_cfg = cfg
+    best_tensors: dict[str, np.ndarray] = {}
+    for res_real in cand_reals:
+        res_scale = max(res_real / 127.0, 1e-6)
+        ecfg, tens = _build_plm1_tensors(model, cfg, res_scale, logit_span_real)
+        nll = _eval_int8_nll(ecfg, tens, calib_batches, dev_str)
+        if nll < best_nll:
+            best_nll = nll
+            best_res_real = res_real
+            best_cfg = ecfg
+            best_tensors = tens
+
     model_path = out_dir / "model.bin"
-    sha = save_plm1(model_path, cfg, tensors)
-    return sha, model_path.stat().st_size
+    sha = save_plm1(model_path, best_cfg, best_tensors)
+    calib_info = {
+        "res_real_full_scale": round(best_res_real, 4),
+        "res_scale": round(best_res_real / 127.0, 6),
+        "logit_span_p995": round(logit_span_real, 4),
+        "logit_shift": best_cfg.logit_shift,
+        "calib_int8_nll": round(best_nll, 4),
+    }
+    print(f"[export] calibrated {calib_info}")
+    return sha, model_path.stat().st_size, best_cfg, calib_info
+
+
+def _write_manifest(
+    out_dir: Path,
+    cfg: PlmConfig,
+    n_params: int,
+    model_sha: str,
+    model_bytes: int,
+    calib_info: dict[str, float],
+    extra: dict[str, Any] | None = None,
+) -> int:
+    vocab_bytes = (out_dir / "vocab_bytes.bin").read_bytes()
+    vocab_sha = hashlib.sha256(vocab_bytes).hexdigest()
+    manifest: dict[str, Any] = {
+        "schema": "pocketlib-model-manifest-v1",
+        "codec_id": 3,
+        "codec_name": "ilogs-qwen3-plm1-cdf24",
+        "params": n_params,
+        "model_bin": "model.bin",
+        "model_bytes": model_bytes,
+        "model_sha256": model_sha,
+        "vocab_bytes_bin": "vocab_bytes.bin",
+        "vocab_bytes_sha256": vocab_sha,
+        "config": cfg.__dict__,
+        "calibration": calib_info,
+        "cdf_total": CDF_TOTAL,
+        "determinism_contract": "D3: integer-only CUDA / AVX2 / NEON / scalar",
+    }
+    if extra:
+        manifest.update(extra)
+    manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    (out_dir / "model_manifest.json").write_bytes(manifest_bytes)
+    return struct.unpack("<Q", hashlib.sha256(manifest_bytes).digest()[:8])[0]
 
 
 def main() -> int:
@@ -352,6 +461,7 @@ def main() -> int:
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--lr", type=float, default=1.5e-3)
     ap.add_argument("--skip-entropy-q16", type=int, default=65_536, help="1.0 bit in Q16")
+    ap.add_argument("--reexport-from", type=Path, default=None, help="Re-export an existing model_fp.pt dir with calibrated INT8 PTQ")
     args = ap.parse_args()
 
     if args.check_env:
@@ -360,6 +470,38 @@ def main() -> int:
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    if args.reexport_from is not None:
+        import shutil
+        src_dir = args.reexport_from
+        ckpt = torch.load(src_dir / "model_fp.pt", map_location="cpu", weights_only=False)
+        cfg = PlmConfig(**ckpt["cfg"])
+        model = CompactQwen3(cfg).to(device).eval()
+        model.load_state_dict(ckpt["state_dict"])
+        n_params = sum(p.numel() for p in model.parameters())
+        if src_dir.resolve() != args.out_dir.resolve():
+            for fn in ("tokenizer.json", "vocab_bytes.bin"):
+                shutil.copy2(src_dir / fn, args.out_dir / fn)
+        tok = Tokenizer.from_file(str(args.out_dir / "tokenizer.json"))
+        # Build 4 balanced calibration chunks from the training corpus (stride-sampled, first 40 MB).
+        raw_bytes = args.corpus.read_bytes()
+        n_tot = min(len(raw_bytes), args.train_bytes)
+        seqs: list[list[int]] = []
+        for frac in (0.15, 0.45, 0.72, 0.90):
+            off = min(int(n_tot * frac), max(0, len(raw_bytes) - 16384))
+            chunk = raw_bytes[off:off + 16384].decode("utf-8", errors="ignore")
+            tids = tok.encode(chunk).ids[:cfg.max_seq_len]
+            if len(tids) == cfg.max_seq_len:
+                seqs.append(tids)
+        calib_x = torch.tensor(seqs, dtype=torch.long)
+        model_sha, model_bytes, export_cfg, calib_info = export_plm1_from_torch(model, cfg, calib_x, args.out_dir)
+        manifest_id = _write_manifest(
+            args.out_dir, export_cfg, n_params, model_sha, model_bytes, calib_info,
+            extra={"reexported_from": str(src_dir)},
+        )
+        print(f"[reexport] Exported calibrated PLM1 model.bin ({model_bytes / 1e6:.2f} MB) sha256={model_sha[:16]}... manifest_id={manifest_id:#018x}")
+        return 0
+
     print(f"[train] device={device} vocab={args.vocab_size} d={args.d_model} L={args.n_layers} steps={args.steps}")
 
     t0 = time.perf_counter()
@@ -413,6 +555,9 @@ def main() -> int:
         return x, y
 
     model.train()
+    best_val_loss = float("inf")
+    best_step = 0
+    best_state_dict: dict[str, torch.Tensor] | None = None
     for step in range(1, args.steps + 1):
         # Cosine LR decay
         prog = step / args.steps
@@ -432,43 +577,39 @@ def main() -> int:
         if step == 1 or step % 100 == 0 or step == args.steps:
             model.eval()
             with torch.no_grad():
-                vx, vy = sample_batch(val_ids)
-                vlogits = model(vx)
-                vloss = F.cross_entropy(vlogits.view(-1, actual_vocab), vy.view(-1)).item()
+                vlosses = []
+                for _ in range(4):
+                    vx, vy = sample_batch(val_ids)
+                    vlogits = model(vx)
+                    vlosses.append(F.cross_entropy(vlogits.view(-1, actual_vocab), vy.view(-1)).item())
+                vloss = sum(vlosses) / len(vlosses)
+            if vloss < best_val_loss:
+                best_val_loss = vloss
+                best_step = step
+                best_state_dict = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
             model.train()
             bpt = vloss / math.log(2.0)
             est_bpb = bpt / (len(raw_train) / len(ids))
+            mark = " *" if step == best_step else ""
             print(
                 f"  step {step:4d}/{args.steps} | train_loss={loss.item():.3f} | "
-                f"val_loss={vloss:.3f} (~{est_bpb:.3f} bpb FP) | elapsed={time.perf_counter() - t_start:.1f}s"
+                f"val_loss={vloss:.3f} (~{est_bpb:.3f} bpb FP){mark} | elapsed={time.perf_counter() - t_start:.1f}s"
             )
 
-    # Save float checkpoint for reproducibility / future QAT
-    torch.save({"cfg": cfg.__dict__, "state_dict": model.state_dict()}, args.out_dir / "model_fp.pt")
+    if best_state_dict is not None:
+        print(f"[train] Restoring best checkpoint from step {best_step} (val_loss={best_val_loss:.3f})")
+        model.load_state_dict(best_state_dict)
 
-    # Export exact deterministic PLM1 integer binary
+    # Save float checkpoint for reproducibility / future QAT / re-export calibration
+    torch.save({"cfg": cfg.__dict__, "state_dict": model.state_dict(), "best_step": best_step, "best_val_loss": best_val_loss}, args.out_dir / "model_fp.pt")
+
+    # Export calibrated exact deterministic PLM1 integer binary
     calib_x, _ = sample_batch(val_ids)
-    model_sha, model_bytes = export_plm1_from_torch(model, cfg, calib_x[:2, :128], args.out_dir)
-    vocab_bytes = (args.out_dir / "vocab_bytes.bin").read_bytes()
-    vocab_sha = hashlib.sha256(vocab_bytes).hexdigest()
-
-    manifest = {
-        "schema": "pocketlib-model-manifest-v1",
-        "codec_id": 3,
-        "codec_name": "ilogs-qwen3-plm1-cdf24",
-        "params": n_params,
-        "model_bin": "model.bin",
-        "model_bytes": model_bytes,
-        "model_sha256": model_sha,
-        "vocab_bytes_bin": "vocab_bytes.bin",
-        "vocab_bytes_sha256": vocab_sha,
-        "config": cfg.__dict__,
-        "cdf_total": CDF_TOTAL,
-        "determinism_contract": "D3: integer-only CUDA / AVX2 / NEON / scalar",
-    }
-    manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    (args.out_dir / "model_manifest.json").write_bytes(manifest_bytes)
-    manifest_id = struct.unpack("<Q", hashlib.sha256(manifest_bytes).digest()[:8])[0]
+    model_sha, model_bytes, export_cfg, calib_info = export_plm1_from_torch(model, cfg, calib_x[:4], args.out_dir)
+    manifest_id = _write_manifest(
+        args.out_dir, export_cfg, n_params, model_sha, model_bytes, calib_info,
+        extra={"best_step": best_step, "best_val_loss": round(best_val_loss, 4)},
+    )
     print(f"[train] Exported PLM1 model.bin ({model_bytes / 1e6:.2f} MB) sha256={model_sha[:16]}... manifest_id={manifest_id:#018x}")
     return 0
 

@@ -416,3 +416,133 @@ fn readonly_catalog_fd_and_shared_vault_pread_parallel_export() {
     // Underlying catalog file on disk must remain byte-for-byte untouched.
     assert_eq!(std::fs::read(&cat_path).unwrap(), orig_cat_bytes);
 }
+
+struct BatchSpyCodec {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl ColdCodec for BatchSpyCodec {
+    fn codec_id(&self) -> CodecId {
+        CodecId::Custom
+    }
+
+    fn pack(&self, input: &[u8], _manifest_id: u64) -> Result<Bytes, shardstow_core::CodecError> {
+        Ok(Bytes::copy_from_slice(input))
+    }
+
+    fn unpack_stream(
+        &self,
+        payload: Bytes,
+        _manifest_id: u64,
+        _expected_len: u32,
+    ) -> shardstow_core::BoxStream<'static, Result<Bytes, shardstow_core::CodecError>> {
+        Box::pin(futures_util::stream::once(async move { Ok(payload) }))
+    }
+
+    fn unpack_batch_sync(
+        &self,
+        items: &[(Bytes, u32)],
+        _manifest_id: u64,
+        batch_size: usize,
+        _max_threads: usize,
+    ) -> Option<Vec<Result<Bytes, shardstow_core::CodecError>>> {
+        assert_eq!(batch_size, 4);
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(items.iter().map(|(p, _)| Ok(p.clone())).collect())
+    }
+}
+
+#[test]
+fn export_book_parallel_shared_batches_same_manifest_and_verifies_crc() {
+    let dir = tempfile::tempdir().unwrap();
+    let cat_path = dir.path().join("cat_batch.redb");
+    let vault_path = dir.path().join("vault_batch.nlib");
+    let out_dir = dir.path().join("out_batch");
+
+    let catalog = Catalog::open_or_create(&cat_path).unwrap();
+    let mut writer = VaultWriter::new(std::fs::File::create(&vault_path).unwrap());
+    let mut chapters = Vec::new();
+    for idx in 0u32..6 {
+        let body = format!("Chapter {idx} content (mixed codecs + batch CRC check).").into_bytes();
+        // Mix chapter 2 as Raw to ensure grouping separates codecs while preserving chapter order.
+        let (cid, mid) = if idx == 2 {
+            (CodecId::Raw, 0)
+        } else {
+            (CodecId::Custom, 0xCAFE)
+        };
+        let hdr = FrameHeader::new(cid, mid, &body).unwrap();
+        let (off, len) = writer.write_frame(&hdr, &body).unwrap();
+        chapters.push(ChapterRecord {
+            book_id: 11,
+            chapter_index: idx,
+            title: format!("Sec {idx}"),
+            vault_offset: off,
+            frame_len: len,
+            raw_len: body.len() as u32,
+            media_refs: vec![],
+        });
+    }
+    writer.flush().unwrap();
+    catalog
+        .insert_book_with_chapters(
+            &BookRecord {
+                id: 11,
+                title: "Batched Export Verification".into(),
+                author: "Tester".into(),
+                language: "en".into(),
+                tags: vec!["batch".into()],
+                chapter_count: 6,
+                media_refs: vec![],
+            },
+            &chapters,
+        )
+        .unwrap();
+
+    let spy = std::sync::Arc::new(BatchSpyCodec {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let mut registry = CodecRegistry::with_raw();
+    registry.register(spy.clone());
+    let shared_vault = shardstow_core::SharedVaultReader::open_path(&vault_path).unwrap();
+
+    let md_path = shardstow_core::export_book_parallel_shared::<Cursor<&'static [u8]>>(
+        &catalog,
+        &shared_vault,
+        &registry,
+        None,
+        11,
+        ExportFormat::Markdown,
+        &out_dir,
+        4,
+    )
+    .unwrap();
+    assert_eq!(spy.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    let md = std::fs::read_to_string(&md_path).unwrap();
+    let mut prev_pos = 0usize;
+    for idx in 0..6 {
+        let needle = format!("Chapter {idx} content (mixed codecs + batch CRC check).");
+        let pos = md.find(&needle).unwrap();
+        assert!(pos >= prev_pos, "chapters out of order");
+        prev_pos = pos;
+    }
+
+    // Flip 1 byte in a batched chapter frame and confirm CRC rejection aborts export cleanly.
+    let mut corrupt_bytes = std::fs::read(&vault_path).unwrap();
+    let ch1 = catalog.get_chapter(11, 1).unwrap().unwrap();
+    corrupt_bytes[ch1.vault_offset as usize + HEADER_LEN + 2] ^= 0x01;
+    let corrupt_vault_path = dir.path().join("vault_corrupt.nlib");
+    std::fs::write(&corrupt_vault_path, corrupt_bytes).unwrap();
+    let corrupt_vault = shardstow_core::SharedVaultReader::open_path(&corrupt_vault_path).unwrap();
+    let err = shardstow_core::export_book_parallel_shared::<Cursor<&'static [u8]>>(
+        &catalog,
+        &corrupt_vault,
+        &registry,
+        None,
+        11,
+        ExportFormat::Markdown,
+        &dir.path().join("out_bad"),
+        4,
+    )
+    .unwrap_err();
+    assert!(matches!(err, CoreError::CrcMismatch { .. }), "got {err:?}");
+}

@@ -25,6 +25,22 @@ pub trait ColdCodec: Send + Sync {
         manifest_id: u64,
         expected_len: u32,
     ) -> BoxStream<'static, Result<Bytes, CodecError>>;
+
+    /// Optional cross-frame batched synchronous decode for DRAM-bandwidth-bound codecs (e.g. PLM1/PLM2).
+    ///
+    /// Advances up to `batch_size` frames per weight read under a shared `manifest_id`, cooperating
+    /// across up to `max_threads` worker threads on disjoint output rows.
+    /// Returns `None` when the codec does not implement batched decoding (default).
+    /// When `Some(results)` is returned, `results.len()` must equal `items.len()` in matching order.
+    fn unpack_batch_sync(
+        &self,
+        _items: &[(Bytes, u32)],
+        _manifest_id: u64,
+        _batch_size: usize,
+        _max_threads: usize,
+    ) -> Option<Vec<Result<Bytes, CodecError>>> {
+        None
+    }
 }
 
 /// Pass-through uncompressed codec (`codec_id = 0`).

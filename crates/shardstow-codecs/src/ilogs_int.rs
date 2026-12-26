@@ -4,9 +4,12 @@
 //! Uses `dot_i8` (AVX2 on `x86_64`, NEON on `aarch64`, scalar fallback) and contiguous
 //! head-major INT8 KV caches (Decision D3, Spec v1.0 Section 5).
 
+use std::cell::UnsafeCell;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use bytes::Bytes;
@@ -14,8 +17,9 @@ use futures_util::stream;
 use shardstow_core::{manifest_id_from_bytes, BoxStream, CodecError, CodecId, ColdCodec};
 
 use crate::int_coder::{
-    dot_i8, dot_i8_batch_i32, linear_i16_requant, linear_i8_requant, IntNgramSkip,
-    OwnedIntArithDecoder, CDF_TOTAL,
+    attn_scores_gqa_i8, attn_weighted_v_i8, dot_i8, dot_i8_batch_i32, dot_i8_batch_multi_i32,
+    linear_i16_requant, linear_i16_requant_multi, linear_i8_requant, linear_i8_requant_multi,
+    IntNgramSkip, OwnedIntArithDecoder, CDF_TOTAL,
 };
 
 const STREAM_CHUNK_TOKENS: usize = 32;
@@ -839,6 +843,775 @@ enum ModelSource {
     },
 }
 
+/// Atomic generation-based spin barrier with yield fallback for persistent row-parallel workers.
+/// Pads `arrived` and `phase` onto separate 64-byte cache lines to eliminate false sharing.
+#[repr(align(64))]
+struct AlignedUsize(AtomicUsize);
+
+struct SpinBarrier {
+    n: usize,
+    arrived: AlignedUsize,
+    phase: AlignedUsize,
+}
+
+impl SpinBarrier {
+    fn new(n: usize) -> Self {
+        Self {
+            n,
+            arrived: AlignedUsize(AtomicUsize::new(0)),
+            phase: AlignedUsize(AtomicUsize::new(0)),
+        }
+    }
+
+    #[inline]
+    fn wait(&self) {
+        if self.n <= 1 {
+            return;
+        }
+        let my_phase = self.phase.0.load(Ordering::Relaxed);
+        if self.arrived.0.fetch_add(1, Ordering::AcqRel) + 1 == self.n {
+            self.arrived.0.store(0, Ordering::Relaxed);
+            self.phase.0.store(my_phase.wrapping_add(1), Ordering::Release);
+        } else {
+            let mut spins = 0u32;
+            while self.phase.0.load(Ordering::Acquire) == my_phase {
+                if spins < 65_536 {
+                    std::hint::spin_loop();
+                    spins += 1;
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn row_range(total: usize, tid: usize, workers: usize) -> (usize, usize) {
+    let base = total / workers;
+    let rem = total % workers;
+    let start = tid * base + tid.min(rem);
+    let len = base + usize::from(tid < rem);
+    (start, start + len)
+}
+
+#[derive(Clone, Copy)]
+struct SlotPtrs {
+    xn: *mut i8,
+    qkv: *mut i8,
+    q_rot: *mut i8,
+    attn_out: *mut i8,
+    o_buf: *mut i8,
+    o_buf_i16: *mut i16,
+    gate_buf: *mut i8,
+    up_buf: *mut i8,
+    mid_buf: *mut i8,
+    down_buf: *mut i8,
+    down_buf_i16: *mut i16,
+    logits: *mut i32,
+    k_layers: *const *mut i8,
+    v_layers: *const *mut i8,
+    pos: usize,
+}
+
+unsafe impl Send for SlotPtrs {}
+unsafe impl Sync for SlotPtrs {}
+
+struct SyncUnsafe<T>(UnsafeCell<T>);
+unsafe impl<T: Send> Sync for SyncUnsafe<T> {}
+unsafe impl<T: Send> Send for SyncUnsafe<T> {}
+
+impl<T> SyncUnsafe<T> {
+    fn new(v: T) -> Self {
+        Self(UnsafeCell::new(v))
+    }
+    #[inline]
+    fn get(&self) -> *mut T {
+        self.0.get()
+    }
+}
+
+struct BatchSlot {
+    item_idx: usize,
+    dec: OwnedIntArithDecoder,
+    kv: KvState,
+    k_ptrs: Vec<*mut i8>,
+    v_ptrs: Vec<*mut i8>,
+    ngram: IntNgramSkip,
+    history: Vec<u32>,
+    out: Vec<u8>,
+    n_tokens: usize,
+    idx: usize,
+    prev_tok: usize,
+    skipped: usize,
+    pos: usize,
+    need_logits: bool,
+    skip_sym: Option<usize>,
+}
+
+unsafe impl Send for BatchSlot {}
+
+impl BatchSlot {
+    fn from_item(cfg: &PlmConfig, mut kv: KvState, item_idx: usize, payload: Bytes, expected_len: u32) -> Self {
+        let n_tokens = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+        let k_ptrs: Vec<*mut i8> = kv.k.iter_mut().map(|v| v.as_mut_ptr()).collect();
+        let v_ptrs: Vec<*mut i8> = kv.v.iter_mut().map(|v| v.as_mut_ptr()).collect();
+        Self {
+            item_idx,
+            dec: OwnedIntArithDecoder::new(payload.slice(4..)),
+            kv,
+            k_ptrs,
+            v_ptrs,
+            ngram: IntNgramSkip::new(cfg.ngram_order, cfg.skip_entropy_q16),
+            history: Vec::with_capacity(n_tokens),
+            out: Vec::with_capacity(usize::min(expected_len as usize, 1 << 20)),
+            n_tokens,
+            idx: 0,
+            prev_tok: 0,
+            skipped: 0,
+            pos: 0,
+            need_logits: false,
+            skip_sym: None,
+        }
+    }
+
+    #[inline]
+    fn ptrs(&mut self) -> SlotPtrs {
+        SlotPtrs {
+            xn: self.kv.xn.as_mut_ptr(),
+            qkv: self.kv.qkv.as_mut_ptr(),
+            q_rot: self.kv.q_rot.as_mut_ptr(),
+            attn_out: self.kv.attn_out.as_mut_ptr(),
+            o_buf: self.kv.o_buf.as_mut_ptr(),
+            o_buf_i16: self.kv.o_buf_i16.as_mut_ptr(),
+            gate_buf: self.kv.gate_buf.as_mut_ptr(),
+            up_buf: self.kv.up_buf.as_mut_ptr(),
+            mid_buf: self.kv.mid_buf.as_mut_ptr(),
+            down_buf: self.kv.down_buf.as_mut_ptr(),
+            down_buf_i16: self.kv.down_buf_i16.as_mut_ptr(),
+            logits: self.kv.logits.as_mut_ptr(),
+            k_layers: self.k_ptrs.as_ptr(),
+            v_layers: self.v_ptrs.as_ptr(),
+            pos: self.pos,
+        }
+    }
+}
+
+/// Cross-chapter batched decode advancing up to `batch_size` chapters per DRAM weight read.
+/// Reuses `KvState` allocations as slots finish and refill immediately from `items`, and cooperates
+/// across up to `max_threads` persistent scoped workers on disjoint output rows and per-slot norms.
+/// Bit-identical to sequential `PlmDecoderState::next_chunk` (zero float, identical integer ops).
+fn decode_batch_with_model(
+    model: &PlmModel,
+    items: &[(Bytes, u32)],
+    batch_size: usize,
+    max_threads: usize,
+) -> Vec<Result<(Vec<u8>, usize), CodecError>> {
+    let mut results: Vec<Option<Result<(Vec<u8>, usize), CodecError>>> =
+        (0..items.len()).map(|_| None).collect();
+    let mut pending = VecDeque::with_capacity(items.len());
+    for (i, (payload, _)) in items.iter().enumerate() {
+        if payload.len() < 4 {
+            results[i] = Some(Err(CodecError::InvalidPayload(
+                "PLM frame payload < 4 bytes".into(),
+            )));
+            continue;
+        }
+        let n_tokens = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+        if n_tokens == 0 {
+            results[i] = Some(Ok((Vec::new(), 0)));
+            continue;
+        }
+        pending.push_back(i);
+    }
+
+    if !pending.is_empty() {
+        let cfg = &model.cfg;
+        let is_v2 = cfg.version == PLM2_VERSION;
+        let hd = cfg.head_dim;
+        let half = hd / 2;
+        let g = cfg.n_heads / cfg.n_kv_heads;
+        let q_end = cfg.n_heads * hd;
+        let k_end = q_end + cfg.n_kv_heads * hd;
+        let qkv_out = (cfg.n_heads + 2 * cfg.n_kv_heads) * hd;
+        let o_in = cfg.n_heads * hd;
+        let kv_stride = cfg.max_seq_len * hd;
+        let rem = (CDF_TOTAL as u64) - (cfg.vocab_size as u64);
+
+        let eff_batch = batch_size.max(1).min(pending.len());
+        let workers = max_threads
+            .max(1)
+            .min(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
+
+        let mut init_slots = Vec::with_capacity(eff_batch);
+        for _ in 0..eff_batch {
+            let item_idx = pending.pop_front().unwrap();
+            let (ref payload, expected_len) = items[item_idx];
+            let kv = KvState::new(cfg);
+            init_slots.push(SyncUnsafe::new(BatchSlot::from_item(
+                cfg,
+                kv,
+                item_idx,
+                payload.clone(),
+                expected_len,
+            )));
+        }
+
+        let slots_shared = SyncUnsafe::new(init_slots);
+        let ptrs_shared = SyncUnsafe::new(Vec::<SlotPtrs>::with_capacity(eff_batch));
+        let logit_idx_shared = SyncUnsafe::new(Vec::<usize>::with_capacity(eff_batch));
+        let active_len = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        let barrier = SpinBarrier::new(workers);
+        let results_shared = SyncUnsafe::new(results);
+        let pending_shared = SyncUnsafe::new(pending);
+
+        let worker_loop = |tid: usize| {
+            let mut xs: Vec<&[i8]> = Vec::with_capacity(eff_batch);
+            let mut out_i8: Vec<&mut [i8]> = Vec::with_capacity(eff_batch);
+            let mut out_i8_b: Vec<&mut [i8]> = Vec::with_capacity(eff_batch);
+            let mut out_i16: Vec<&mut [i16]> = Vec::with_capacity(eff_batch);
+            let mut out_i32: Vec<&mut [i32]> = Vec::with_capacity(eff_batch);
+            let mut q_norm = vec![0i8; hd];
+            let mut k_norm = vec![0i8; hd];
+            let mut k_rot = vec![0i8; hd];
+            let mut gqa_scores: Vec<Vec<i64>> = (0..g).map(|_| vec![0i64; cfg.max_seq_len]).collect();
+            let mut gqa_max = vec![0i64; g];
+            let mut gqa_qs: Vec<&[i8]> = Vec::with_capacity(g);
+            let mut acc_v = vec![0i64; hd];
+            let mut first_step = true;
+
+            loop {
+                if tid == 0 {
+                    // SAFETY: thread 0 has exclusive access to slots/pending/results/ptrs/logit_idx
+                    // outside the barrier-bracketed parallel region.
+                    let slots = unsafe { &mut *slots_shared.get() };
+                    let pending = unsafe { &mut *pending_shared.get() };
+                    let res_out = unsafe { &mut *results_shared.get() };
+                    let ptrs = unsafe { &mut *ptrs_shared.get() };
+                    let logit_indices = unsafe { &mut *logit_idx_shared.get() };
+
+                    if !first_step {
+                        let mut b = 0usize;
+                        while b < slots.len() {
+                            let finished = {
+                                let s = unsafe { &mut *slots[b].get() };
+                                let sym = match s.skip_sym {
+                                    Some(tok) => tok,
+                                    None => decode_neural_cdf_fast(
+                                        &mut s.dec,
+                                        &s.kv.logits,
+                                        &model.cdf_exp_lut,
+                                        cfg.logit_shift,
+                                        rem,
+                                        &mut s.kv.di_buf,
+                                    ),
+                                };
+                                s.out.extend_from_slice(&model.vocab_bytes[sym]);
+                                s.ngram.observe(&s.history, sym as u32);
+                                s.history.push(sym as u32);
+                                s.prev_tok = sym;
+                                s.idx += 1;
+                                s.idx >= s.n_tokens
+                            };
+                            if finished {
+                                let old = unsafe { &mut *slots[b].get() };
+                                let done_idx = old.item_idx;
+                                let done_bytes = std::mem::take(&mut old.out);
+                                let done_skipped = old.skipped;
+                                res_out[done_idx] = Some(Ok((done_bytes, done_skipped)));
+                                if let Some(next_idx) = pending.pop_front() {
+                                    let (ref payload, expected_len) = items[next_idx];
+                                    let dummy_kv = KvState {
+                                        k: Vec::new(),
+                                        v: Vec::new(),
+                                        x: Vec::new(),
+                                        x_i16: Vec::new(),
+                                        xn: Vec::new(),
+                                        qkv: Vec::new(),
+                                        q_rot: Vec::new(),
+                                        k_rot: Vec::new(),
+                                        q_norm: Vec::new(),
+                                        k_norm: Vec::new(),
+                                        attn_out: Vec::new(),
+                                        o_buf: Vec::new(),
+                                        o_buf_i16: Vec::new(),
+                                        gate_buf: Vec::new(),
+                                        up_buf: Vec::new(),
+                                        mid_buf: Vec::new(),
+                                        down_buf: Vec::new(),
+                                        down_buf_i16: Vec::new(),
+                                        scores: Vec::new(),
+                                        acc_v: Vec::new(),
+                                        logits: Vec::new(),
+                                        di_buf: Vec::new(),
+                                        skip_buf: Vec::new(),
+                                    };
+                                    let reused_kv = std::mem::replace(&mut old.kv, dummy_kv);
+                                    *old = BatchSlot::from_item(
+                                        cfg,
+                                        reused_kv,
+                                        next_idx,
+                                        payload.clone(),
+                                        expected_len,
+                                    );
+                                    b += 1;
+                                } else {
+                                    slots.swap_remove(b);
+                                }
+                            } else {
+                                b += 1;
+                            }
+                        }
+                    }
+                    first_step = false;
+
+                    if slots.is_empty() {
+                        stop.store(true, Ordering::Relaxed);
+                        barrier.wait();
+                        break;
+                    }
+
+                    ptrs.clear();
+                    logit_indices.clear();
+                    for (b, slot_cell) in slots.iter().enumerate() {
+                        let s = unsafe { &mut *slot_cell.get() };
+                        s.pos = s.idx % cfg.max_seq_len;
+                        if let Some((entries, total_obs, best_tok)) =
+                            s.ngram.query_table(&s.history)
+                        {
+                            let tok = decode_ngram_skip_sparse(
+                                &mut s.dec,
+                                entries,
+                                total_obs,
+                                best_tok,
+                                rem,
+                                cfg.vocab_size,
+                                &mut s.kv.skip_buf,
+                            );
+                            s.skip_sym = Some(tok);
+                            s.need_logits = false;
+                            s.skipped += 1;
+                        } else {
+                            s.skip_sym = None;
+                            s.need_logits = true;
+                            logit_indices.push(b);
+                        }
+                        match &model.embed_w {
+                            EmbedWeights::I8(ew) => {
+                                s.kv.x.copy_from_slice(
+                                    &ew[s.prev_tok * cfg.d_model..(s.prev_tok + 1) * cfg.d_model],
+                                );
+                            }
+                            EmbedWeights::I16(ew) => {
+                                s.kv.x_i16.copy_from_slice(
+                                    &ew[s.prev_tok * cfg.d_model..(s.prev_tok + 1) * cfg.d_model],
+                                );
+                            }
+                        }
+                        ptrs.push(s.ptrs());
+                    }
+                    active_len.store(slots.len(), Ordering::Relaxed);
+                }
+
+                barrier.wait();
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                let n_act = active_len.load(Ordering::Relaxed);
+                // SAFETY: thread 0 does not mutate slots/ptrs/logit_indices between barrier_start and barrier_end.
+                let slots = unsafe { &*slots_shared.get() };
+                let ptrs = unsafe { &*ptrs_shared.get() };
+                let logit_indices = unsafe { &*logit_idx_shared.get() };
+
+                let (qkv_r0, qkv_r1) = row_range(qkv_out, tid, workers);
+                let (d_r0, d_r1) = row_range(cfg.d_model, tid, workers);
+                let (ff_r0, ff_r1) = row_range(cfg.d_ff, tid, workers);
+                let (v_r0, v_r1) = row_range(cfg.vocab_size, tid, workers);
+
+                for (l, lw) in model.layers.iter().enumerate() {
+                    // 1. Pre-attention RMSNorm (slot-parallel).
+                    for b in (tid..n_act).step_by(workers) {
+                        let s = unsafe { &mut *slots[b].get() };
+                        if is_v2 {
+                            int_rms_norm_i16(
+                                &s.kv.x_i16,
+                                &lw.g1,
+                                cfg.eps_int,
+                                cfg.norm_shift,
+                                &mut s.kv.xn,
+                            );
+                        } else {
+                            int_rms_norm(
+                                &s.kv.x,
+                                &lw.g1,
+                                cfg.eps_int,
+                                cfg.norm_shift,
+                                &mut s.kv.xn,
+                            );
+                        }
+                    }
+                    barrier.wait();
+
+                    // 2. QKV linear projection (row-parallel, single weight stream per batch).
+                    if qkv_r0 < qkv_r1 {
+                        xs.clear();
+                        out_i8.clear();
+                        for p in &ptrs[..n_act] {
+                            unsafe {
+                                xs.push(std::slice::from_raw_parts(p.xn, cfg.d_model));
+                                out_i8.push(std::slice::from_raw_parts_mut(
+                                    p.qkv.add(qkv_r0),
+                                    qkv_r1 - qkv_r0,
+                                ));
+                            }
+                        }
+                        linear_i8_requant_multi(
+                            &xs,
+                            &lw.qkv.w[qkv_r0 * cfg.d_model..qkv_r1 * cfg.d_model],
+                            &lw.qkv.m[qkv_r0..qkv_r1],
+                            &lw.qkv.sh[qkv_r0..qkv_r1],
+                            &mut out_i8,
+                        );
+                    }
+                    barrier.wait();
+
+                    // 3. Q/K RMSNorm + RoPE + KV cache write + GQA causal attention ((slot, kv_head)-parallel).
+                    let total_kv_groups = n_act * cfg.n_kv_heads;
+                    for job in (tid..total_kv_groups).step_by(workers) {
+                        let b = job / cfg.n_kv_heads;
+                        let kh = job % cfg.n_kv_heads;
+                        let p = &ptrs[b];
+                        let pos = p.pos;
+                        let seq_len = pos + 1;
+                        let cos_row = &model.rope_cos[pos * half..(pos + 1) * half];
+                        let sin_row = &model.rope_sin[pos * half..(pos + 1) * half];
+                        let kv_base = kh * kv_stride;
+                        unsafe {
+                            let k_layer = *p.k_layers.add(l);
+                            let v_layer = *p.v_layers.add(l);
+                            let k_src = std::slice::from_raw_parts(
+                                p.qkv.add(q_end + kh * hd),
+                                hd,
+                            );
+                            let v_src = std::slice::from_raw_parts(
+                                p.qkv.add(k_end + kh * hd),
+                                hd,
+                            );
+                            int_rms_norm(k_src, &lw.gk, cfg.eps_int, cfg.norm_shift, &mut k_norm);
+                            apply_rope_i8(&k_norm, cos_row, sin_row, &mut k_rot);
+                            let dst = kv_base + pos * hd;
+                            std::slice::from_raw_parts_mut(k_layer.add(dst), hd)
+                                .copy_from_slice(&k_rot);
+                            std::slice::from_raw_parts_mut(v_layer.add(dst), hd)
+                                .copy_from_slice(v_src);
+
+                            gqa_qs.clear();
+                            for oh in 0..g {
+                                let h = kh * g + oh;
+                                let q_src = std::slice::from_raw_parts(p.qkv.add(h * hd), hd);
+                                let q_dst = std::slice::from_raw_parts_mut(p.q_rot.add(h * hd), hd);
+                                int_rms_norm(q_src, &lw.gq, cfg.eps_int, cfg.norm_shift, &mut q_norm);
+                                apply_rope_i8(&q_norm, cos_row, sin_row, q_dst);
+                                gqa_qs.push(std::slice::from_raw_parts(p.q_rot.add(h * hd), hd));
+                            }
+
+                            let k_mat = std::slice::from_raw_parts(k_layer.add(kv_base), seq_len * hd);
+                            let v_mat = std::slice::from_raw_parts(v_layer.add(kv_base), seq_len * hd);
+                            {
+                                let mut sc_refs: Vec<&mut [i64]> = gqa_scores
+                                    .iter_mut()
+                                    .map(|sc| &mut sc[..seq_len])
+                                    .collect();
+                                attn_scores_gqa_i8(
+                                    &gqa_qs,
+                                    k_mat,
+                                    hd,
+                                    seq_len,
+                                    cfg.attn_shift,
+                                    &mut sc_refs,
+                                    &mut gqa_max,
+                                );
+                            }
+                            for oh in 0..g {
+                                let h = kh * g + oh;
+                                let sum_w = attn_weighted_v_i8(
+                                    &gqa_scores[oh][..seq_len],
+                                    gqa_max[oh],
+                                    &model.attn_exp_lut,
+                                    v_mat,
+                                    hd,
+                                    &mut acc_v,
+                                );
+                                let out_h = std::slice::from_raw_parts_mut(p.attn_out.add(h * hd), hd);
+                                for di in 0..hd {
+                                    out_h[di] = clamp_i8_i64(acc_v[di] / sum_w);
+                                }
+                            }
+                        }
+                    }
+                    barrier.wait();
+
+                    // 4. O projection (row-parallel, single weight stream per batch).
+                    if d_r0 < d_r1 {
+                        xs.clear();
+                        for p in &ptrs[..n_act] {
+                            unsafe { xs.push(std::slice::from_raw_parts(p.attn_out, o_in)) };
+                        }
+                        if is_v2 {
+                            out_i16.clear();
+                            for p in &ptrs[..n_act] {
+                                unsafe {
+                                    out_i16.push(std::slice::from_raw_parts_mut(
+                                        p.o_buf_i16.add(d_r0),
+                                        d_r1 - d_r0,
+                                    ));
+                                }
+                            }
+                            linear_i16_requant_multi(
+                                &xs,
+                                &lw.o.w[d_r0 * o_in..d_r1 * o_in],
+                                &lw.o.m[d_r0..d_r1],
+                                &lw.o.sh[d_r0..d_r1],
+                                &mut out_i16,
+                            );
+                        } else {
+                            out_i8.clear();
+                            for p in &ptrs[..n_act] {
+                                unsafe {
+                                    out_i8.push(std::slice::from_raw_parts_mut(
+                                        p.o_buf.add(d_r0),
+                                        d_r1 - d_r0,
+                                    ));
+                                }
+                            }
+                            linear_i8_requant_multi(
+                                &xs,
+                                &lw.o.w[d_r0 * o_in..d_r1 * o_in],
+                                &lw.o.m[d_r0..d_r1],
+                                &lw.o.sh[d_r0..d_r1],
+                                &mut out_i8,
+                            );
+                        }
+                    }
+                    barrier.wait();
+
+                    // 5. Residual add + pre-FFN RMSNorm (slot-parallel).
+                    for b in (tid..n_act).step_by(workers) {
+                        let s = unsafe { &mut *slots[b].get() };
+                        if is_v2 {
+                            for i in 0..cfg.d_model {
+                                s.kv.x_i16[i] =
+                                    clamp_i16_i64(s.kv.x_i16[i] as i64 + s.kv.o_buf_i16[i] as i64);
+                            }
+                            int_rms_norm_i16(
+                                &s.kv.x_i16,
+                                &lw.g2,
+                                cfg.eps_int,
+                                cfg.norm_shift,
+                                &mut s.kv.xn,
+                            );
+                        } else {
+                            for i in 0..cfg.d_model {
+                                s.kv.x[i] =
+                                    clamp_i8_i64(s.kv.x[i] as i64 + s.kv.o_buf[i] as i64);
+                            }
+                            int_rms_norm(
+                                &s.kv.x,
+                                &lw.g2,
+                                cfg.eps_int,
+                                cfg.norm_shift,
+                                &mut s.kv.xn,
+                            );
+                        }
+                    }
+                    barrier.wait();
+
+                    // 6. Gate + Up projections (row-parallel, combined before one barrier).
+                    if ff_r0 < ff_r1 {
+                        xs.clear();
+                        out_i8.clear();
+                        out_i8_b.clear();
+                        for p in &ptrs[..n_act] {
+                            unsafe {
+                                xs.push(std::slice::from_raw_parts(p.xn, cfg.d_model));
+                                out_i8.push(std::slice::from_raw_parts_mut(
+                                    p.gate_buf.add(ff_r0),
+                                    ff_r1 - ff_r0,
+                                ));
+                                out_i8_b.push(std::slice::from_raw_parts_mut(
+                                    p.up_buf.add(ff_r0),
+                                    ff_r1 - ff_r0,
+                                ));
+                            }
+                        }
+                        linear_i8_requant_multi(
+                            &xs,
+                            &lw.gate.w[ff_r0 * cfg.d_model..ff_r1 * cfg.d_model],
+                            &lw.gate.m[ff_r0..ff_r1],
+                            &lw.gate.sh[ff_r0..ff_r1],
+                            &mut out_i8,
+                        );
+                        linear_i8_requant_multi(
+                            &xs,
+                            &lw.up.w[ff_r0 * cfg.d_model..ff_r1 * cfg.d_model],
+                            &lw.up.m[ff_r0..ff_r1],
+                            &lw.up.sh[ff_r0..ff_r1],
+                            &mut out_i8_b,
+                        );
+                    }
+                    barrier.wait();
+
+                    // 7. SiLU LUT + elementwise product (slot-parallel).
+                    for b in (tid..n_act).step_by(workers) {
+                        let s = unsafe { &mut *slots[b].get() };
+                        for i in 0..cfg.d_ff {
+                            let g_act =
+                                model.silu_lut[(s.kv.gate_buf[i] as i32 + 128) as usize] as i32;
+                            s.kv.mid_buf[i] =
+                                clamp_i8_i64(((g_act * (s.kv.up_buf[i] as i32)) >> 7) as i64);
+                        }
+                    }
+                    barrier.wait();
+
+                    // 8. Down projection (row-parallel, single weight stream per batch).
+                    if d_r0 < d_r1 {
+                        xs.clear();
+                        for p in &ptrs[..n_act] {
+                            unsafe { xs.push(std::slice::from_raw_parts(p.mid_buf, cfg.d_ff)) };
+                        }
+                        if is_v2 {
+                            out_i16.clear();
+                            for p in &ptrs[..n_act] {
+                                unsafe {
+                                    out_i16.push(std::slice::from_raw_parts_mut(
+                                        p.down_buf_i16.add(d_r0),
+                                        d_r1 - d_r0,
+                                    ));
+                                }
+                            }
+                            linear_i16_requant_multi(
+                                &xs,
+                                &lw.down.w[d_r0 * cfg.d_ff..d_r1 * cfg.d_ff],
+                                &lw.down.m[d_r0..d_r1],
+                                &lw.down.sh[d_r0..d_r1],
+                                &mut out_i16,
+                            );
+                        } else {
+                            out_i8.clear();
+                            for p in &ptrs[..n_act] {
+                                unsafe {
+                                    out_i8.push(std::slice::from_raw_parts_mut(
+                                        p.down_buf.add(d_r0),
+                                        d_r1 - d_r0,
+                                    ));
+                                }
+                            }
+                            linear_i8_requant_multi(
+                                &xs,
+                                &lw.down.w[d_r0 * cfg.d_ff..d_r1 * cfg.d_ff],
+                                &lw.down.m[d_r0..d_r1],
+                                &lw.down.sh[d_r0..d_r1],
+                                &mut out_i8,
+                            );
+                        }
+                    }
+                    barrier.wait();
+
+                    // 9. Post-FFN residual add (slot-parallel; same thread owns slot for next layer norm1).
+                    for b in (tid..n_act).step_by(workers) {
+                        let s = unsafe { &mut *slots[b].get() };
+                        if is_v2 {
+                            for i in 0..cfg.d_model {
+                                s.kv.x_i16[i] = clamp_i16_i64(
+                                    s.kv.x_i16[i] as i64 + s.kv.down_buf_i16[i] as i64,
+                                );
+                            }
+                        } else {
+                            for i in 0..cfg.d_model {
+                                s.kv.x[i] =
+                                    clamp_i8_i64(s.kv.x[i] as i64 + s.kv.down_buf[i] as i64);
+                            }
+                        }
+                    }
+                }
+
+                // 10. Final RMSNorm + LM head (only for non-skipped slots; skipped slots skip head_w).
+                if !logit_indices.is_empty() {
+                    for &b in logit_indices.iter() {
+                        if b % workers == tid {
+                            let s = unsafe { &mut *slots[b].get() };
+                            if is_v2 {
+                                int_rms_norm_i16(
+                                    &s.kv.x_i16,
+                                    &model.final_gamma,
+                                    cfg.eps_int,
+                                    cfg.norm_shift,
+                                    &mut s.kv.xn,
+                                );
+                            } else {
+                                int_rms_norm(
+                                    &s.kv.x,
+                                    &model.final_gamma,
+                                    cfg.eps_int,
+                                    cfg.norm_shift,
+                                    &mut s.kv.xn,
+                                );
+                            }
+                        }
+                    }
+                    barrier.wait();
+
+                    if v_r0 < v_r1 {
+                        xs.clear();
+                        out_i32.clear();
+                        for &b in logit_indices.iter() {
+                            let p = &ptrs[b];
+                            unsafe {
+                                xs.push(std::slice::from_raw_parts(p.xn, cfg.d_model));
+                                out_i32.push(std::slice::from_raw_parts_mut(
+                                    p.logits.add(v_r0),
+                                    v_r1 - v_r0,
+                                ));
+                            }
+                        }
+                        dot_i8_batch_multi_i32(
+                            &xs,
+                            &model.head_w[v_r0 * cfg.d_model..v_r1 * cfg.d_model],
+                            &mut out_i32,
+                        );
+                    }
+                }
+                barrier.wait();
+            }
+        };
+
+        if workers == 1 {
+            worker_loop(0);
+        } else {
+            std::thread::scope(|scope| {
+                for tid in 1..workers {
+                    scope.spawn(move || worker_loop(tid));
+                }
+                worker_loop(0);
+            });
+        }
+
+        results = results_shared.0.into_inner();
+    }
+
+    results
+        .into_iter()
+        .enumerate()
+        .map(|(i, slot)| {
+            slot.unwrap_or_else(|| {
+                Err(CodecError::Decompress(format!("missing batched decode output {i}")))
+            })
+        })
+        .collect()
+}
+
 /// Gate 2 deterministic integer `ilogs-qwen3` decoder (`codec_id = 3`).
 /// Supports both `PLM1` (`int8` residual) and `PLM2` (`int16` residual).
 /// Lazy-loads `model.bin` on first decode so metadata commands (`search`/`info`) stay instant.
@@ -954,6 +1727,38 @@ impl IlogsIntCodec {
         let out = st.next_chunk(n).unwrap_or_default();
         Ok((out, st.skipped))
     }
+
+    /// Decode multiple `PLM1`/`PLM2` frame payloads in cross-chapter lockstep (`batch_size` frames
+    /// per weight read, row-parallel across up to `max_threads` scoped workers).
+    /// Returns `(decoded_bytes, skipped_tokens)` per item in matching order.
+    pub fn decode_batch_sync(
+        &self,
+        items: &[(Bytes, u32)],
+        manifest_id: u64,
+        batch_size: usize,
+        max_threads: usize,
+    ) -> Vec<Result<(Vec<u8>, usize), CodecError>> {
+        let (model, expected_id) = match self.resolve_model() {
+            Ok(pair) => pair,
+            Err(err) => {
+                let msg = err.to_string();
+                return (0..items.len())
+                    .map(|_| Err(CodecError::Decompress(msg.clone())))
+                    .collect();
+            }
+        };
+        if expected_id != manifest_id {
+            return (0..items.len())
+                .map(|_| {
+                    Err(CodecError::ManifestMismatch {
+                        expected: expected_id,
+                        actual: manifest_id,
+                    })
+                })
+                .collect();
+        }
+        decode_batch_with_model(&model, items, batch_size, max_threads)
+    }
 }
 
 impl ColdCodec for IlogsIntCodec {
@@ -965,6 +1770,21 @@ impl ColdCodec for IlogsIntCodec {
         Err(CodecError::NotImplemented(
             "codec-ilogs integer encoder is offline (encoder/pack_vault.py)",
         ))
+    }
+
+    fn unpack_batch_sync(
+        &self,
+        items: &[(Bytes, u32)],
+        manifest_id: u64,
+        batch_size: usize,
+        max_threads: usize,
+    ) -> Option<Vec<Result<Bytes, CodecError>>> {
+        let out = self
+            .decode_batch_sync(items, manifest_id, batch_size, max_threads)
+            .into_iter()
+            .map(|r| r.map(|(bytes, _skipped)| Bytes::from(bytes)))
+            .collect();
+        Some(out)
     }
 
     fn unpack_stream(
@@ -997,5 +1817,273 @@ impl ColdCodec for IlogsIntCodec {
             s.next_chunk(STREAM_CHUNK_TOKENS)
                 .map(|bytes| (Ok(Bytes::from(bytes)), s))
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::int_coder::IntArithEncoder;
+
+    fn make_synthetic_model(version: u32, vocab_size: usize, d_model: usize, n_layers: usize) -> Arc<PlmModel> {
+        let n_heads = 4usize;
+        let n_kv_heads = 2usize;
+        let head_dim = d_model / n_heads;
+        let d_ff = d_model * 2;
+        let max_seq_len = 8usize;
+        let cfg = PlmConfig {
+            version,
+            vocab_size,
+            d_model,
+            n_layers,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            d_ff,
+            max_seq_len,
+            ngram_order: 2,
+            skip_entropy_q16: 65_536, // 1.0 bit threshold to trigger online skipping
+            eps_int: 1,
+            norm_shift: 18,
+            attn_shift: 6,
+            logit_shift: 4,
+        };
+        let rope_len = max_seq_len * (head_dim / 2);
+        let rope_cos: Vec<i16> = (0..rope_len).map(|i| (((i * 73) % 16000) as i16) + 100).collect();
+        let rope_sin: Vec<i16> = (0..rope_len).map(|i| ((i * 37) % 8000) as i16 - 4000).collect();
+        let mut attn_exp_lut = [0u32; 256];
+        let mut cdf_exp_lut = [0u32; 256];
+        let mut silu_lut = [0i8; 256];
+        for i in 0..256 {
+            attn_exp_lut[i] = (1u32 << 14).checked_shr((i / 12) as u32).unwrap_or(0).max(1);
+            cdf_exp_lut[i] = (1u32 << 16).checked_shr((i / 10) as u32).unwrap_or(0).max(1);
+            let v = (i as i32) - 128;
+            silu_lut[i] = (if v >= 0 { v } else { v / 4 }).clamp(-127, 127) as i8;
+        }
+        let mk_i8 = |len: usize, seed: usize| -> Vec<i8> {
+            (0..len)
+                .map(|i| ((i.wrapping_mul(seed).wrapping_add(17)) % 251) as i8)
+                .collect()
+        };
+        let mk_lin = |out_d: usize, in_d: usize, seed: usize| -> QuantLinear {
+            QuantLinear {
+                w: mk_i8(out_d * in_d, seed),
+                m: (0..out_d).map(|r| 1024 + (r as i64) * 31).collect(),
+                sh: (0..out_d).map(|r| 12 + (r as u8 % 4)).collect(),
+            }
+        };
+        let qkv_out = (n_heads + 2 * n_kv_heads) * head_dim;
+        let o_in = n_heads * head_dim;
+        let layers = (0..n_layers)
+            .map(|l| LayerWeights {
+                g1: vec![1024; d_model],
+                g2: vec![1024; d_model],
+                gq: vec![1024; head_dim],
+                gk: vec![1024; head_dim],
+                qkv: mk_lin(qkv_out, d_model, 31 + l * 7),
+                o: mk_lin(d_model, o_in, 43 + l * 5),
+                gate: mk_lin(d_ff, d_model, 59 + l * 11),
+                up: mk_lin(d_ff, d_model, 67 + l * 13),
+                down: mk_lin(d_model, d_ff, 71 + l * 3),
+            })
+            .collect();
+        let embed_w = if version == PLM2_VERSION {
+            EmbedWeights::I16(
+                (0..vocab_size * d_model)
+                    .map(|i| ((i.wrapping_mul(29) % 4001) as i16) - 2000)
+                    .collect(),
+            )
+        } else {
+            EmbedWeights::I8(mk_i8(vocab_size * d_model, 29))
+        };
+        let vocab_bytes = (0..vocab_size)
+            .map(|i| format!("t{i} ").into_bytes())
+            .collect();
+        Arc::new(PlmModel {
+            cfg,
+            rope_cos,
+            rope_sin,
+            attn_exp_lut,
+            cdf_exp_lut,
+            silu_lut,
+            embed_w,
+            final_gamma: vec![1024; d_model],
+            head_w: mk_i8(vocab_size * d_model, 97),
+            layers,
+            vocab_bytes,
+        })
+    }
+
+    fn encode_synthetic_tokens(model: &PlmModel, tokens: &[usize]) -> Bytes {
+        let cfg = &model.cfg;
+        let rem = (CDF_TOTAL as u64) - (cfg.vocab_size as u64);
+        let mut enc = IntArithEncoder::new();
+        let mut kv = KvState::new(cfg);
+        let mut ngram = IntNgramSkip::new(cfg.ngram_order, cfg.skip_entropy_q16);
+        let mut history = Vec::with_capacity(tokens.len());
+        let mut prev_tok = 0usize;
+        for (idx, &sym) in tokens.iter().enumerate() {
+            let pos = idx % cfg.max_seq_len;
+            if let Some((entries, total_obs, best_tok)) = ngram.query_table(&history) {
+                let mut map = std::collections::HashMap::new();
+                let mut used = 0u64;
+                for &(t, c) in entries {
+                    let add = ((c as u64) * rem) / total_obs;
+                    used += add;
+                    *map.entry(t).or_insert(0u32) += add as u32;
+                }
+                let bonus = (rem - used) as u32;
+                *map.entry(best_tok).or_insert(0u32) += bonus;
+                let mut cum = 0u32;
+                for v in 0..cfg.vocab_size {
+                    let w = 1u32 + map.get(&(v as u32)).copied().unwrap_or(0);
+                    if v == sym {
+                        enc.encode(cum, cum + w, CDF_TOTAL);
+                        break;
+                    }
+                    cum += w;
+                }
+                kv.step(model, prev_tok, pos, false);
+            } else {
+                kv.step(model, prev_tok, pos, true);
+                let mut max_l = i32::MIN;
+                let mut best_idx = 0usize;
+                for (i, &l) in kv.logits.iter().enumerate() {
+                    if l > max_l {
+                        max_l = l;
+                        best_idx = i;
+                    }
+                }
+                let rnd = if cfg.logit_shift > 0 {
+                    1i64 << (cfg.logit_shift - 1)
+                } else {
+                    0
+                };
+                let mut ws = Vec::with_capacity(cfg.vocab_size);
+                let mut sum_w = 0u128;
+                for &l in &kv.logits {
+                    let mut d = (max_l as i64) - (l as i64);
+                    if cfg.logit_shift > 0 {
+                        d = (d + rnd) >> cfg.logit_shift;
+                    }
+                    let w = model.cdf_exp_lut[d.clamp(0, 255) as usize] as u128;
+                    ws.push(w);
+                    sum_w += w;
+                }
+                let rem128 = rem as u128;
+                let mut used = 0u128;
+                let mut adds = Vec::with_capacity(cfg.vocab_size);
+                for &w in &ws {
+                    let a = (w * rem128) / sum_w;
+                    adds.push(a as u32);
+                    used += a;
+                }
+                adds[best_idx] = adds[best_idx].wrapping_add((rem - (used as u64)) as u32);
+                let mut cum = 0u32;
+                for (v, &a) in adds.iter().enumerate() {
+                    let width = 1u32 + a;
+                    if v == sym {
+                        enc.encode(cum, cum + width, CDF_TOTAL);
+                        break;
+                    }
+                    cum += width;
+                }
+            }
+            ngram.observe(&history, sym as u32);
+            history.push(sym as u32);
+            prev_tok = sym;
+        }
+        let bits = enc.finish();
+        let mut payload = Vec::with_capacity(4 + bits.len());
+        payload.extend_from_slice(&(tokens.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&bits);
+        Bytes::from(payload)
+    }
+
+    #[test]
+    fn batched_decode_matches_single_chapter_bit_exact_plm1_and_plm2() {
+        for version in [PLM_VERSION, PLM2_VERSION] {
+            let model = make_synthetic_model(version, 32, 64, 2);
+            let codec = IlogsIntCodec::with_model(Arc::clone(&model), 0x1234);
+
+            // Variable-length chapters: empty, 1-tok, context wrap (>8), and repeating tokens (ngram skip!)
+            let token_seqs: Vec<Vec<usize>> = vec![
+                vec![],
+                vec![5],
+                vec![1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2],
+                vec![3, 7, 11, 15, 19, 23, 27, 31, 4, 8, 12],
+                vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                vec![2, 4, 6, 8, 10],
+                vec![9, 10, 9, 10, 9, 10, 9, 10, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+            ];
+            let expected_bytes: Vec<Vec<u8>> = token_seqs
+                .iter()
+                .map(|seq| seq.iter().flat_map(|&t| model.vocab_bytes[t].clone()).collect())
+                .collect();
+            let items: Vec<(Bytes, u32)> = token_seqs
+                .iter()
+                .zip(expected_bytes.iter())
+                .map(|(seq, raw)| (encode_synthetic_tokens(&model, seq), raw.len() as u32))
+                .collect();
+
+            // Verify single-chapter reference & skipped count
+            let mut single_results = Vec::new();
+            let mut any_skipped = false;
+            for (i, (payload, _)) in items.iter().enumerate() {
+                let (bytes, skipped) = codec.decode_payload_sync(payload, 0x1234).unwrap();
+                assert_eq!(bytes, expected_bytes[i], "single decode mismatch v{version} ch{i}");
+                if skipped > 0 {
+                    any_skipped = true;
+                }
+                single_results.push((bytes, skipped));
+            }
+            assert!(any_skipped, "test must exercise n-gram skip path alongside neural steps");
+
+            for (batch_size, threads) in [(1, 1), (2, 1), (2, 3), (4, 1), (4, 4), (6, 2)] {
+                let got = codec.decode_batch_sync(&items, 0x1234, batch_size, threads);
+                assert_eq!(got.len(), items.len());
+                for (i, res) in got.into_iter().enumerate() {
+                    let pair = res.unwrap();
+                    assert_eq!(
+                        pair, single_results[i],
+                        "batch mismatch v{version} B={batch_size} T={threads} ch{i}"
+                    );
+                }
+            }
+
+            // Truncated payload must fail only that item without poisoning siblings.
+            let mut mixed = items.clone();
+            mixed[3] = (Bytes::from_static(&[1, 2]), 10);
+            let got = codec.decode_batch_sync(&mixed, 0x1234, 4, 4);
+            assert!(matches!(got[3], Err(CodecError::InvalidPayload(_))));
+            for i in [0, 1, 2, 4, 5, 6] {
+                assert_eq!(got[i].as_ref().unwrap(), &single_results[i]);
+            }
+        }
+
+        // Also verify hd=64 (AVX-512 hd64 attention path) end-to-end against single-chapter decode.
+        let model_hd64 = make_synthetic_model(PLM2_VERSION, 32, 256, 1);
+        let codec_hd64 = IlogsIntCodec::with_model(Arc::clone(&model_hd64), 0x5678);
+        let seqs: Vec<Vec<usize>> = vec![
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            vec![2, 4, 2, 4, 2, 4, 2, 4, 2, 4, 2, 4],
+            vec![11, 12, 13, 14, 15],
+            vec![0, 31, 0, 31, 0, 31, 0, 31, 0],
+        ];
+        let items: Vec<(Bytes, u32)> = seqs
+            .iter()
+            .map(|s| {
+                let raw_len = s.iter().map(|&t| model_hd64.vocab_bytes[t].len()).sum::<usize>() as u32;
+                (encode_synthetic_tokens(&model_hd64, s), raw_len)
+            })
+            .collect();
+        let ref_out: Vec<(Vec<u8>, usize)> = items
+            .iter()
+            .map(|(p, _)| codec_hd64.decode_payload_sync(p, 0x5678).unwrap())
+            .collect();
+        let bat_out = codec_hd64.decode_batch_sync(&items, 0x5678, 4, 4);
+        for (i, r) in bat_out.into_iter().enumerate() {
+            assert_eq!(r.unwrap(), ref_out[i], "hd=64 end-to-end batch mismatch ch{i}");
+        }
     }
 }

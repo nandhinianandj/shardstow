@@ -73,10 +73,14 @@ where
     Ok(final_path)
 }
 
+/// Default cross-chapter decode batch size for DRAM-bandwidth-bound codecs (`PLM1`/`PLM2`).
+pub const DEFAULT_DECODE_BATCH_SIZE: usize = 4;
+
 /// Parallel single-book checkout exporter for filesystem vaults (zero `mmap`, `std::thread::scope`).
 ///
 /// Opens one shared `SharedVaultReader` (`pread` on Unix/Android), decodes & CRC32-verifies
-/// chapters concurrently (up to `max_threads`), and commits the standalone `.md` or `.epub`
+/// chapters using cross-chapter batching (`DEFAULT_DECODE_BATCH_SIZE = 4`) when supported by the
+/// codec (or parallel per-chapter decode otherwise), and commits the standalone `.md` or `.epub`
 /// atomically in chapter order.
 pub fn export_book_parallel_path<M: Read + Seek>(
     catalog: &Catalog,
@@ -88,13 +92,82 @@ pub fn export_book_parallel_path<M: Read + Seek>(
     out_dir: &Path,
     max_threads: usize,
 ) -> Result<PathBuf, CoreError> {
+    export_book_parallel_path_batched(
+        catalog,
+        vault_path,
+        registry,
+        media,
+        book_id,
+        format,
+        out_dir,
+        max_threads,
+        DEFAULT_DECODE_BATCH_SIZE,
+    )
+}
+
+/// Configurable-batch counterpart to `export_book_parallel_path`.
+#[allow(clippy::too_many_arguments)]
+pub fn export_book_parallel_path_batched<M: Read + Seek>(
+    catalog: &Catalog,
+    vault_path: &Path,
+    registry: &CodecRegistry,
+    media: Option<&mut MediaPack<M>>,
+    book_id: u64,
+    format: ExportFormat,
+    out_dir: &Path,
+    max_threads: usize,
+    batch_size: usize,
+) -> Result<PathBuf, CoreError> {
     let vault = SharedVaultReader::open_path(vault_path)?;
-    export_book_parallel_shared(catalog, &vault, registry, media, book_id, format, out_dir, max_threads)
+    export_book_parallel_shared_batched(
+        catalog,
+        &vault,
+        registry,
+        media,
+        book_id,
+        format,
+        out_dir,
+        max_threads,
+        batch_size,
+    )
 }
 
 /// Parallel single-book checkout exporter over a shared `SharedVaultReader` (works with
 /// zero-copy Android SAF detached fds — zero `File::open`, zero `mmap`).
+/// Uses `DEFAULT_DECODE_BATCH_SIZE = 4` when supported by the chapter codec.
 pub fn export_book_parallel_shared<M: Read + Seek>(
+    catalog: &Catalog,
+    vault: &SharedVaultReader,
+    registry: &CodecRegistry,
+    media: Option<&mut MediaPack<M>>,
+    book_id: u64,
+    format: ExportFormat,
+    out_dir: &Path,
+    max_threads: usize,
+) -> Result<PathBuf, CoreError> {
+    export_book_parallel_shared_batched(
+        catalog,
+        vault,
+        registry,
+        media,
+        book_id,
+        format,
+        out_dir,
+        max_threads,
+        DEFAULT_DECODE_BATCH_SIZE,
+    )
+}
+
+/// Configurable-batch counterpart to `export_book_parallel_shared`.
+///
+/// Groups chapters sharing `(codec_id, manifest_id)` and invokes `ColdCodec::unpack_batch_sync`
+/// so DRAM-bandwidth-bound neural codecs (`PLM1`/`PLM2`) advance up to `batch_size` chapters per
+/// weight read while cooperating across up to `max_threads` worker threads on disjoint output rows.
+/// Non-batched codecs (and `batch_size <= 1` or singleton groups) fall back to parallel per-chapter
+/// `decode_chapter_shared_sync`. Every decoded frame is strictly length-, CRC32-, and UTF-8-verified
+/// before writing output.
+#[allow(clippy::too_many_arguments)]
+pub fn export_book_parallel_shared_batched<M: Read + Seek>(
     catalog: &Catalog,
     vault: &SharedVaultReader,
     registry: &CodecRegistry,
@@ -103,6 +176,7 @@ pub fn export_book_parallel_shared<M: Read + Seek>(
     format: ExportFormat,
     out_dir: &Path,
     max_threads: usize,
+    batch_size: usize,
 ) -> Result<PathBuf, CoreError> {
     let book = catalog
         .get_book(book_id)?
@@ -114,34 +188,141 @@ pub fn export_book_parallel_shared<M: Read + Seek>(
 
     let workers = max_threads
         .max(1)
-        .min(chapters.len())
         .min(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
+    let eff_batch = batch_size.max(1);
 
-    let next_idx = std::sync::atomic::AtomicUsize::new(0);
-    let results: Vec<std::sync::Mutex<Option<Result<String, CoreError>>>> =
-        (0..chapters.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    let mut results: Vec<Option<Result<String, CoreError>>> =
+        (0..chapters.len()).map(|_| None).collect();
 
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                loop {
+    if eff_batch > 1 && chapters.len() > 1 {
+        // Read compressed frames once so we can group batch-compatible `(codec_id, manifest_id)` runs.
+        let mut frames = Vec::with_capacity(chapters.len());
+        let mut groups: std::collections::BTreeMap<(u8, u64), Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (idx, ch) in chapters.iter().enumerate() {
+            match vault.read_frame(ch.vault_offset, ch.frame_len) {
+                Ok((header, payload)) => {
+                    groups
+                        .entry((header.codec_id.as_u8(), header.manifest_id))
+                        .or_default()
+                        .push(idx);
+                    frames.push(Some((header, payload)));
+                }
+                Err(e) => {
+                    results[idx] = Some(Err(e));
+                    frames.push(None);
+                }
+            }
+        }
+
+        let mut unbatched: Vec<usize> = Vec::new();
+        for ((codec_byte, manifest_id), indices) in groups {
+            if indices.len() <= 1 {
+                unbatched.extend(indices);
+                continue;
+            }
+            let codec_id = crate::frame::CodecId::from_u8(codec_byte);
+            let codec = match registry.get(codec_id) {
+                Ok(c) => c,
+                Err(e) => {
+                    let msg = e.to_string();
+                    for &idx in &indices {
+                        results[idx] = Some(Err(CoreError::Codec(
+                            crate::error::CodecError::Decompress(msg.clone()),
+                        )));
+                    }
+                    // Preserve exact error variant for the first failing index in chapter order.
+                    if let Some(&first_idx) = indices.first() {
+                        results[first_idx] = Some(Err(CoreError::Codec(e)));
+                    }
+                    continue;
+                }
+            };
+            let items: Vec<(bytes::Bytes, u32)> = indices
+                .iter()
+                .map(|&idx| {
+                    let (hdr, payload) = frames[idx].as_ref().unwrap();
+                    (payload.clone(), hdr.raw_len)
+                })
+                .collect();
+            match codec.unpack_batch_sync(&items, manifest_id, eff_batch, workers) {
+                Some(batch_out) => {
+                    if batch_out.len() != indices.len() {
+                        let msg = format!(
+                            "codec {} returned {} batch outputs for {} inputs",
+                            codec_id.name(),
+                            batch_out.len(),
+                            indices.len()
+                        );
+                        for &idx in &indices {
+                            results[idx] = Some(Err(CoreError::Export(msg.clone())));
+                        }
+                        continue;
+                    }
+                    for (&idx, raw_res) in indices.iter().zip(batch_out.into_iter()) {
+                        let (hdr, _) = frames[idx].take().unwrap();
+                        let ch = &chapters[idx];
+                        let verified = match raw_res {
+                            Err(e) => Err(CoreError::Codec(e)),
+                            Ok(raw) => verify_decoded_chapter(&hdr, ch, &raw),
+                        };
+                        results[idx] = Some(verified);
+                    }
+                }
+                None => unbatched.extend(indices),
+            }
+        }
+
+        if !unbatched.is_empty() {
+            let unbatched_workers = workers.min(unbatched.len());
+            let next_pos = std::sync::atomic::AtomicUsize::new(0);
+            let slots: Vec<std::sync::Mutex<Option<Result<String, CoreError>>>> =
+                (0..unbatched.len()).map(|_| std::sync::Mutex::new(None)).collect();
+            std::thread::scope(|scope| {
+                for _ in 0..unbatched_workers {
+                    scope.spawn(|| loop {
+                        let pos = next_pos.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if pos >= unbatched.len() {
+                            break;
+                        }
+                        let idx = unbatched[pos];
+                        let ch = &chapters[idx];
+                        let (hdr, payload) = frames[idx].as_ref().unwrap();
+                        let res = decode_frame_sync(registry, *hdr, payload.clone(), ch);
+                        *slots[pos].lock().unwrap() = Some(res);
+                    });
+                }
+            });
+            for (pos, slot) in slots.into_iter().enumerate() {
+                results[unbatched[pos]] = slot.into_inner().unwrap();
+            }
+        }
+    } else {
+        let per_ch_workers = workers.min(chapters.len());
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<std::sync::Mutex<Option<Result<String, CoreError>>>> =
+            (0..chapters.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..per_ch_workers {
+                scope.spawn(|| loop {
                     let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if idx >= chapters.len() {
                         break;
                     }
                     let ch = &chapters[idx];
                     let res = decode_chapter_shared_sync(vault, registry, ch);
-                    *results[idx].lock().unwrap() = Some(res);
-                }
-            });
+                    *slots[idx].lock().unwrap() = Some(res);
+                });
+            }
+        });
+        for (idx, slot) in slots.into_iter().enumerate() {
+            results[idx] = slot.into_inner().unwrap();
         }
-    });
+    }
 
     let mut decoded = Vec::with_capacity(chapters.len());
     for (idx, slot) in results.into_iter().enumerate() {
         let item = slot
-            .into_inner()
-            .unwrap()
             .ok_or_else(|| CoreError::Export(format!("missing decoded chapter {idx}")))?;
         decoded.push(item?);
     }
@@ -163,12 +344,34 @@ pub fn export_book_parallel_shared<M: Read + Seek>(
     Ok(final_path)
 }
 
-fn decode_chapter_shared_sync(
-    vault: &SharedVaultReader,
+fn verify_decoded_chapter(
+    header: &crate::frame::FrameHeader,
+    ch: &ChapterRecord,
+    raw: &[u8],
+) -> Result<String, CoreError> {
+    if raw.len() as u64 != header.raw_len as u64 {
+        return Err(CoreError::LengthMismatch {
+            expected: header.raw_len as u64,
+            actual: raw.len() as u64,
+        });
+    }
+    let actual_crc = crc32fast::hash(raw);
+    if actual_crc != header.crc32 {
+        return Err(CoreError::CrcMismatch {
+            expected: header.crc32,
+            actual: actual_crc,
+        });
+    }
+    String::from_utf8(raw.to_vec())
+        .map_err(|e| CoreError::Export(format!("chapter {} invalid UTF-8: {e}", ch.chapter_index)))
+}
+
+fn decode_frame_sync(
     registry: &CodecRegistry,
+    header: crate::frame::FrameHeader,
+    payload: bytes::Bytes,
     ch: &ChapterRecord,
 ) -> Result<String, CoreError> {
-    let (header, payload) = vault.read_frame(ch.vault_offset, ch.frame_len)?;
     let codec = registry.get(header.codec_id)?;
     let stream = VerifiedChapterStream::from_codec(codec.as_ref(), header, payload, None);
     let mut pinned = Box::pin(stream);
@@ -185,6 +388,15 @@ fn decode_chapter_shared_sync(
     }
     String::from_utf8(raw)
         .map_err(|e| CoreError::Export(format!("chapter {} invalid UTF-8: {e}", ch.chapter_index)))
+}
+
+fn decode_chapter_shared_sync(
+    vault: &SharedVaultReader,
+    registry: &CodecRegistry,
+    ch: &ChapterRecord,
+) -> Result<String, CoreError> {
+    let (header, payload) = vault.read_frame(ch.vault_offset, ch.frame_len)?;
+    decode_frame_sync(registry, header, payload, ch)
 }
 
 fn write_markdown_predecoded<M: Read + Seek>(

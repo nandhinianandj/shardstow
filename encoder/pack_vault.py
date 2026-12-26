@@ -125,6 +125,7 @@ def main() -> int:
     ap.add_argument("--batch-chunks", type=int, default=8, help="GPU chunk batch size for batched PLM1/PLM2 packing")
     ap.add_argument("--cdf-workers", type=int, default=8, help="CPU threads for C11 fast_cdf arithmetic coding")
     ap.add_argument("--zstd-gate-bpb", type=float, default=0.0, help="Only test zstd-dict/fot fallback if PLM bpb > gate (0 = always test)")
+    ap.add_argument("--record-eval", type=str, default=None, help="Record measured bpb into encoder/models_registry.json under this section key")
     ap.add_argument("--legacy-pack", action="store_true", help="Use single-chunk pure-Python reference packer")
     args = ap.parse_args()
 
@@ -302,6 +303,27 @@ def main() -> int:
     print(f"[pack_vault] codec={args.codec} frames={len(chapters_out)} raw={raw_total:,}B vault={offset:,}B ({bpb:.4f} bpb)")
     if args.codec == "hybrid":
         print(f"[pack_vault] hybrid_split={fallback_counts}")
+    if args.record_eval and args.model_dir is not None:
+        from model_registry import record_eval
+        by_book: dict[int, list[int]] = {}
+        for ch_row in chapters_out:
+            acc = by_book.setdefault(int(ch_row["book_id"]), [0, 0])
+            acc[0] += int(ch_row["raw_len"])
+            acc[1] += int(ch_row["frame_len"])
+        payload_metrics: dict[str, Any] = {
+            "hybrid_bpb" if args.codec == "hybrid" else "plm_only_bpb": round(bpb, 4),
+            "by_book_bpb_hybrid" if args.codec == "hybrid" else "by_book_bpb_plm": {
+                f"B{bid}": round((fl * 8.0) / max(1, rl), 3) for bid, (rl, fl) in sorted(by_book.items())
+            },
+        }
+        if args.codec == "hybrid":
+            payload_metrics["hybrid_split"] = {
+                "plm": fallback_counts["ilogs-qwen3"],
+                "zstd_dict": fallback_counts["zstd-dict"],
+                "fot_zstd": fallback_counts["fot-zstd"],
+            }
+        record_eval(args.model_dir.name, args.record_eval, payload_metrics)
+        print(f"[pack_vault] recorded {args.record_eval} for {args.model_dir.name} in models_registry.json")
     print(f"[pack_vault] Wrote {vault_path} and {seed_path}")
     return 0
 

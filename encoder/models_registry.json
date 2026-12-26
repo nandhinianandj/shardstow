@@ -1,0 +1,189 @@
+{
+  "schema": "pocketlib-model-registry-v1",
+  "notes": "Metadata-only model versioning and benchmark log. Binary weights stay gitignored under encoder/artifacts/.",
+  "baselines_1mb_50ch": {
+    "eval_set": "5 books x 10 x 20 KiB independent frames (1,023,998 B raw), offsets >= 50 MB in gutenberg_100mb.txt (B1), messy_100mb.md (B2), syncthing_100mb.md (B3@50M, B4@80M, B5@95M)",
+    "zstd_dict_112kb": {
+      "overhead_bytes": 114688,
+      "overall_bpb": 2.4061,
+      "by_book_bpb": {"B1": 2.244, "B2": 2.041, "B3": 2.618, "B4": 2.494, "B5": 2.634}
+    },
+    "fot_zstd_cl100k": {
+      "overhead_bytes": 1145126,
+      "overall_bpb": 2.4752,
+      "by_book_bpb": {"B1": 2.566, "B2": 2.314, "B3": 2.543, "B4": 2.482, "B5": 2.471},
+      "phone_verify_50ch_cold_ms": 171
+    },
+    "fot_xz_9e_solid_100mb_syncthing": {
+      "overall_bpb": 1.8587,
+      "note": "Solid 100 MB reference (non-random-access)"
+    }
+  },
+  "models": [
+    {
+      "id": "plm-prose-v1",
+      "plm_version": 1,
+      "git_tag": "v0.0.1",
+      "manifest_id": "0x7884dbacb7a404b5",
+      "model_bytes": 4370000,
+      "model_sha256_prefix": "44f2ce4da72c1830",
+      "params": 4200000,
+      "architecture": {"vocab_size": 2048, "d_model": 256, "n_layers": 4, "d_ff": 768, "max_seq_len": 512},
+      "training": {"corpus": "gutenberg_100mb.txt (20 MB)", "steps": 800, "elapsed_sec": 34.8},
+      "eval_notes": "20 KB held-out Gutenberg: 1.7969 bpb w/hdr; zero-shot syncthing 100 MB: 2.7020 bpb"
+    },
+    {
+      "id": "plm-prose-v2",
+      "plm_version": 1,
+      "git_tag": "v0.0.1",
+      "manifest_id": "0x3891f139b28236f8",
+      "model_bytes": 12860000,
+      "model_sha256_prefix": "39eb7c3d1ccdd33b",
+      "params": 12590000,
+      "architecture": {"vocab_size": 4096, "d_model": 384, "n_layers": 6, "d_ff": 1024, "max_seq_len": 512},
+      "training": {"corpus": "gutenberg_100mb.txt (100 MB)", "steps": 2000, "elapsed_sec": 223.2, "final_val_loss": 3.570, "best_val_loss": 3.442},
+      "eval_1mb_50ch": {
+        "overall_bpb": 1.9997,
+        "by_book_bpb": {"B1": 1.557, "B2": 1.734, "B3": 2.428, "B4": 2.170, "B5": 2.110}
+      },
+      "phone_exynos2100_sdot_4core_ms": {"B1_10ch_epub": 39573, "B4_pdf_10ch_md": 72139}
+    },
+    {
+      "id": "plm-mixed-v3",
+      "plm_version": 1,
+      "git_tag": "v0.0.1",
+      "manifest_id": "0xc663d3a98f3e9e5e",
+      "model_bytes": 16010000,
+      "model_sha256_prefix": "244505c55a0ff64b",
+      "params": 15730000,
+      "architecture": {"vocab_size": 8192, "d_model": 384, "n_layers": 6, "d_ff": 1024, "max_seq_len": 512},
+      "training": {"corpus": "mixed_train_120mb.md (120 MB)", "steps": 2400, "elapsed_sec": 293.2, "final_val_loss": 4.362, "bytes_per_token": 3.35},
+      "eval_1mb_50ch": {
+        "plm_only_bpb": 1.8232,
+        "hybrid_bpb": 1.8205,
+        "hybrid_split": {"plm": 49, "zstd_dict": 1, "fot_zstd": 0},
+        "by_book_bpb_plm": {"B1": 1.647, "B2": 1.762, "B3": 2.129, "B4": 1.812, "B5": 1.766},
+        "by_book_bpb_hybrid": {"B1": 1.647, "B2": 1.762, "B3": 2.115, "B4": 1.812, "B5": 1.766}
+      },
+      "phone_exynos2100_sdot_4core_ms": {"search": 174, "B1_10ch_epub": 40689, "B3_10ch_epub": 49919, "B5_10ch_md": 59478}
+    },
+    {
+      "id": "plm-mixed-v3-cal",
+      "plm_version": 1,
+      "git_tag": "v0.0.2",
+      "reexported_from": "plm-mixed-v3",
+      "manifest_id": "0x5f963be31d4427cd",
+      "model_bytes": 16010000,
+      "model_sha256_prefix": "7148f8a4bb305f5a",
+      "params": 15730000,
+      "architecture": {"vocab_size": 8192, "d_model": 384, "n_layers": 6, "d_ff": 1024, "max_seq_len": 512},
+      "calibration": {"res_real_full_scale": 18.988, "res_scale": 0.149512, "logit_span_p995": 29.1661, "logit_shift": 11, "calib_int8_nll": 4.0809},
+      "eval_1mb_50ch": {
+        "plm_only_bpb": 1.7723,
+        "by_book_bpb_plm": {"B1": 1.595, "B2": 1.698, "B3": 2.067, "B4": 1.772, "B5": 1.728}
+      }
+    },
+    {
+      "id": "plm-mixed-v4",
+      "plm_version": 1,
+      "git_tag": "v0.0.1",
+      "manifest_id": "0xde5c83e09243e6f9",
+      "model_bytes": 16010000,
+      "model_sha256_prefix": "b7b2cc7763100ede",
+      "params": 15730000,
+      "architecture": {"vocab_size": 8192, "d_model": 384, "n_layers": 6, "d_ff": 1024, "max_seq_len": 512},
+      "training": {"corpus": "mixed_train_120mb.md (120 MB)", "steps": 6000, "elapsed_sec": 732.5, "final_val_loss": 4.292, "best_val_loss": 4.105, "best_step": 5500, "bytes_per_token": 3.35},
+      "eval_1mb_50ch": {
+        "plm_only_bpb": 1.9492,
+        "hybrid_bpb": 1.9419,
+        "hybrid_split": {"plm": 47, "zstd_dict": 3, "fot_zstd": 0},
+        "by_book_bpb_plm": {"B1": 1.798, "B2": 1.918, "B3": 2.265, "B4": 1.907, "B5": 1.858},
+        "note": "Uncalibrated res_scale clipped 29.9% of L5 residuals and 21.5%-29.5% of logits; superseded by plm-mixed-v4-cal"
+      }
+    },
+    {
+      "id": "plm-mixed-v4-cal",
+      "plm_version": 1,
+      "git_tag": "v0.0.2",
+      "reexported_from": "plm-mixed-v4",
+      "manifest_id": "0x1ce305ccb888b0ba",
+      "model_bytes": 16010000,
+      "model_sha256_prefix": "e12fb8c73d3676d1",
+      "params": 15730000,
+      "architecture": {"vocab_size": 8192, "d_model": 384, "n_layers": 6, "d_ff": 1024, "max_seq_len": 512},
+      "calibration": {"res_real_full_scale": 62.245, "res_scale": 0.490118, "logit_span_p995": 34.0422, "logit_shift": 11, "calib_int8_nll": 3.7084},
+      "eval_1mb_50ch": {
+        "plm_only_bpb": 1.7347,
+        "hybrid_bpb": 1.7341,
+        "hybrid_split": {"plm": 49, "zstd_dict": 1, "fot_zstd": 0},
+        "hybrid_sha256": "01dee934be669422a46f051b22fb0718c0ea341cecb43c0bec99c1b41025c78c",
+        "by_book_bpb_plm": {"B1": 1.572, "B2": 1.646, "B3": 2.018, "B4": 1.742, "B5": 1.696}
+      },
+      "eval_10mb_sync": {"bpb": 1.6938, "pack_sec_rtx4050": 9.73, "pack_kbps": 1052.3, "gb_hr": 3.79, "peak_vram_mb": 181},
+      "eval_100mb_unseen_syncthing": {"books": 268, "chapters": 5365, "raw_bytes": 101975283, "hybrid_bpb_frames": 1.7642, "zstd_bpb_frames": 2.7468, "skip_pct": 7.56, "plm_kbps": 979.7}
+    },
+    {
+      "id": "plm-mixed-v4-plm2",
+      "plm_version": 2,
+      "git_tag": "v0.0.5",
+      "reexported_from": "plm-mixed-v4",
+      "manifest_id": "0x3401eb343e424ce7",
+      "model_bytes": 19150000,
+      "model_sha256_prefix": "2402455973474c69",
+      "params": 15730000,
+      "architecture": {"vocab_size": 8192, "d_model": 384, "n_layers": 6, "d_ff": 1024, "max_seq_len": 512, "residual": "int16"},
+      "calibration": {"plm_version": 2, "res_real_full_scale": 175.493, "res_scale": 0.005356, "logit_span_p995": 34.0422, "logit_shift": 11, "calib_int8_nll": 3.648},
+      "eval_1mb_50ch": {
+        "hybrid_bpb": 1.7103,
+        "hybrid_split": {"plm": 50, "zstd_dict": 0, "fot_zstd": 0},
+        "by_book_bpb_hybrid": {"B1": 1.550, "B2": 1.617, "B3": 1.987, "B4": 1.721, "B5": 1.676}
+      },
+      "eval_10mb_sync": {"bpb": 1.6688, "pack_sec_rtx4050": 10.20, "pack_kbps": 1003.5, "gb_hr": 3.61, "peak_vram_mb": 187},
+      "eval_full_syncthing": {
+        "books": 5643,
+        "chapters": 176285,
+        "raw_mb": 3483.72,
+        "vault_mb": 724.87,
+        "zstd_only_mb": 1203.18,
+        "hybrid_bpb_frames": 1.6646,
+        "hybrid_bpb_total": 1.709,
+        "zstd_bpb_frames": 2.763,
+        "skip_pct": 6.51,
+        "wall_sec": 4864.9,
+        "plm_kbps": 970.7,
+        "peak_vram_mb": 188.6,
+        "per_kind_bpb": {"mobi": 1.6614, "epub": 1.6574, "pdf": 1.9238, "txt": 1.8406}
+      }
+    },
+    {
+      "id": "plm-mixed-v5-41m",
+      "plm_version": 2,
+      "git_tag": "v0.0.6",
+      "manifest_id": "0x4b40fec4daeed9cb",
+      "model_bytes": 49740000,
+      "model_sha256_prefix": "47a4ebc2b14d1c19",
+      "params": 40900000,
+      "architecture": {"vocab_size": 16384, "d_model": 512, "n_layers": 8, "n_heads": 8, "n_kv_heads": 2, "d_ff": 1536, "max_seq_len": 512, "residual": "int16"},
+      "training": {
+        "corpus": "train_mixed_1gb.md (982.3 MB, 0/250 held-out probes)",
+        "steps": 8000,
+        "batch_size": 8,
+        "grad_accum": 2,
+        "lr": 0.001,
+        "weight_decay": 0.05,
+        "elapsed_sec": 1952,
+        "best_step": 5500,
+        "best_val_loss": 3.847,
+        "bytes_per_token": 3.86
+      },
+      "calibration": {"plm_version": 2, "res_real_full_scale": 267.001, "res_scale": 0.008148, "logit_span_p995": 29.4876, "logit_shift": 10, "calib_int8_nll": 4.0068},
+      "eval_1mb_50ch": {
+        "hybrid_bpb": 1.5132,
+        "hybrid_split": {"plm": 50, "zstd_dict": 0, "fot_zstd": 0},
+        "by_book_bpb_hybrid": {"B1": 1.443, "B2": 1.553, "B3": 1.830, "B4": 1.391, "B5": 1.348}
+      },
+      "eval_10mb_sync": {"bpb": 1.5465, "pack_sec_rtx4050": 17.53, "pack_kbps": 584.2, "gb_hr": 2.10, "skip_pct": 4.93, "peak_vram_mb": 357},
+      "x86_64_4core_export_ms": {"B1_10ch_epub": 24466, "B5_10ch_md": 26187}
+    }
+  ]
+}

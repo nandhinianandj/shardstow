@@ -480,6 +480,7 @@ def main() -> int:
     ap.add_argument("--skip-entropy-q16", type=int, default=65_536, help="1.0 bit in Q16")
     ap.add_argument("--reexport-from", type=Path, default=None, help="Re-export an existing model_fp.pt dir with calibrated INT8 PTQ")
     ap.add_argument("--plm-version", type=int, choices=[1, 2], default=1, help="PLM1 (i8 residual) or PLM2 (i16 residual)")
+    ap.add_argument("--no-register", action="store_true", help="Skip auto-registering model in encoder/models_registry.json")
     args = ap.parse_args()
 
     if args.check_env:
@@ -518,7 +519,10 @@ def main() -> int:
             args.out_dir, export_cfg, n_params, model_sha, model_bytes, calib_info,
             extra={"reexported_from": str(src_dir)},
         )
-        print(f"[reexport] Exported calibrated PLM1 model.bin ({model_bytes / 1e6:.2f} MB) sha256={model_sha[:16]}... manifest_id={manifest_id:#018x}")
+        if not args.no_register:
+            from model_registry import register_model
+            register_model(args.out_dir, reexported_from=src_dir.name)
+        print(f"[reexport] Exported calibrated PLM{export_cfg.version} model.bin ({model_bytes / 1e6:.2f} MB) sha256={model_sha[:16]}... manifest_id={manifest_id:#018x}")
         return 0
 
     print(f"[train] device={device} vocab={args.vocab_size} d={args.d_model} L={args.n_layers} steps={args.steps}")
@@ -653,7 +657,25 @@ def main() -> int:
         args.out_dir, export_cfg, n_params, model_sha, model_bytes, calib_info,
         extra={"best_step": best_step, "best_val_loss": round(best_val_loss, 4)},
     )
-    print(f"[train] Exported PLM1 model.bin ({model_bytes / 1e6:.2f} MB) sha256={model_sha[:16]}... manifest_id={manifest_id:#018x}")
+    if not args.no_register:
+        from model_registry import register_model
+        register_model(
+            args.out_dir,
+            training={
+                "corpus": str(args.corpus),
+                "train_bytes": bytes_read,
+                "steps": args.steps,
+                "batch_size": args.batch_size,
+                "grad_accum": grad_accum,
+                "lr": args.lr,
+                "weight_decay": args.weight_decay,
+                "elapsed_sec": round(time.perf_counter() - t_start, 1),
+                "best_step": best_step,
+                "best_val_loss": round(best_val_loss, 4),
+                "bytes_per_token": round(b_per_tok, 2),
+            },
+        )
+    print(f"[train] Exported PLM{export_cfg.version} model.bin ({model_bytes / 1e6:.2f} MB) sha256={model_sha[:16]}... manifest_id={manifest_id:#018x}")
     return 0
 
 

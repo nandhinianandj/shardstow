@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Lightweight metadata-only model versioning & benchmark registry for pocketlib.
+
+Binary weights remain gitignored under `encoder/artifacts/`.
+`encoder/models_registry.json` is the single source of truth; `encoder/MODEL_RESULTS.md`
+tables can be re-rendered deterministically via `--render-md`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import struct
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_REGISTRY = REPO_ROOT / "encoder/models_registry.json"
+DEFAULT_RESULTS_MD = REPO_ROOT / "encoder/MODEL_RESULTS.md"
+DEFAULT_ARTIFACTS = REPO_ROOT / "encoder/artifacts"
+
+
+def current_git_rev() -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "describe", "--tags", "--always", "--dirty"],
+            cwd=str(REPO_ROOT),
+            stderr=subprocess.DEVNULL,
+        )
+        return out.decode("utf-8", "replace").strip()
+    except Exception:
+        return "unknown"
+
+
+def load_registry(path: Path = DEFAULT_REGISTRY) -> dict[str, Any]:
+    if path.exists():
+        return json.loads(path.read_text("utf-8"))
+    return {
+        "schema": "pocketlib-model-registry-v1",
+        "notes": "Metadata-only model versioning and benchmark log. Binary weights stay gitignored under encoder/artifacts/.",
+        "baselines_1mb_50ch": {},
+        "models": [],
+    }
+
+
+def save_registry(reg: dict[str, Any], path: Path = DEFAULT_REGISTRY) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(reg, indent=2) + "\n", encoding="utf-8")
+
+
+def register_model(
+    model_dir: Path,
+    *,
+    model_id: str | None = None,
+    training: dict[str, Any] | None = None,
+    reexported_from: str | None = None,
+    registry_path: Path = DEFAULT_REGISTRY,
+) -> dict[str, Any]:
+    """Upsert `model_dir/model_manifest.json` into `models_registry.json`."""
+    manifest_p = model_dir / "model_manifest.json"
+    raw = manifest_p.read_bytes()
+    manifest = json.loads(raw.decode("utf-8"))
+    mid = struct.unpack("<Q", hashlib.sha256(raw).digest()[:8])[0]
+    cfg = manifest["config"]
+    entry_id = model_id or model_dir.name
+
+    entry: dict[str, Any] = {
+        "id": entry_id,
+        "plm_version": int(cfg.get("version", 1)),
+        "git_rev": current_git_rev(),
+        "recorded_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "manifest_id": f"{mid:#018x}",
+        "model_bytes": int(manifest["model_bytes"]),
+        "model_sha256_prefix": str(manifest["model_sha256"])[:16],
+        "params": int(manifest["params"]),
+        "architecture": {
+            "vocab_size": cfg["vocab_size"],
+            "d_model": cfg["d_model"],
+            "n_layers": cfg["n_layers"],
+            "n_heads": cfg.get("n_heads"),
+            "n_kv_heads": cfg.get("n_kv_heads"),
+            "d_ff": cfg["d_ff"],
+            "max_seq_len": cfg["max_seq_len"],
+            "residual": "int16" if int(cfg.get("version", 1)) == 2 else "int8",
+        },
+    }
+    if reexported_from:
+        entry["reexported_from"] = reexported_from
+    if manifest.get("calibration"):
+        entry["calibration"] = manifest["calibration"]
+    if training:
+        entry["training"] = training
+
+    reg = load_registry(registry_path)
+    models: list[dict[str, Any]] = reg.setdefault("models", [])
+    for idx, existing in enumerate(models):
+        if existing.get("id") == entry_id:
+            # Preserve previously recorded eval metrics when re-registering metadata.
+            merged = dict(existing)
+            merged.update(entry)
+            models[idx] = merged
+            save_registry(reg, registry_path)
+            return merged
+    models.append(entry)
+    save_registry(reg, registry_path)
+    return entry
+
+
+def record_eval(
+    model_id: str,
+    section: str,
+    metrics: dict[str, Any],
+    registry_path: Path = DEFAULT_REGISTRY,
+) -> dict[str, Any]:
+    reg = load_registry(registry_path)
+    for m in reg.get("models", []):
+        if m.get("id") == model_id or m.get("manifest_id") == model_id:
+            cur = m.get(section)
+            if isinstance(cur, dict):
+                cur.update(metrics)
+            else:
+                m[section] = metrics
+            save_registry(reg, registry_path)
+            return m
+    raise KeyError(f"model not found in registry: {model_id}")
+
+
+def verify_local_artifacts(
+    registry_path: Path = DEFAULT_REGISTRY,
+    artifacts_dir: Path = DEFAULT_ARTIFACTS,
+) -> tuple[int, list[str]]:
+    reg = load_registry(registry_path)
+    checked = 0
+    errors: list[str] = []
+    for m in reg.get("models", []):
+        mdir = artifacts_dir / m["id"]
+        mp = mdir / "model_manifest.json"
+        if not mp.exists():
+            continue
+        raw = mp.read_bytes()
+        manifest = json.loads(raw.decode("utf-8"))
+        mid = f"{struct.unpack('<Q', hashlib.sha256(raw).digest()[:8])[0]:#018x}"
+        sha = str(manifest["model_sha256"])[:16]
+        checked += 1
+        if mid != m["manifest_id"]:
+            errors.append(f"{m['id']}: manifest_id mismatch (registry={m['manifest_id']} local={mid})")
+        if sha != m["model_sha256_prefix"]:
+            errors.append(f"{m['id']}: model_sha256 mismatch (registry={m['model_sha256_prefix']} local={sha})")
+    return checked, errors
+
+
+def format_list(registry_path: Path = DEFAULT_REGISTRY) -> str:
+    reg = load_registry(registry_path)
+    lines = [
+        f"{'ID':20s} {'PLM':>3s} {'TAG':>8s} {'PARAMS':>7s} {'MB':>6s} {'1MB bpb':>8s} {'10MB bpb':>8s} {'MANIFEST_ID':>18s}"
+    ]
+    for m in reg.get("models", []):
+        e1 = m.get("eval_1mb_50ch", {})
+        bpb1 = e1.get("hybrid_bpb", e1.get("plm_only_bpb", e1.get("overall_bpb")))
+        bpb10 = m.get("eval_10mb_sync", {}).get("bpb")
+        tag = m.get("git_tag") or m.get("git_rev") or "-"
+        s1 = f"{bpb1:.4f}" if isinstance(bpb1, (int, float)) else "-"
+        s10 = f"{bpb10:.4f}" if isinstance(bpb10, (int, float)) else "-"
+        lines.append(
+            f"{m['id']:20s} v{m.get('plm_version', 1):<2d} {tag:>8s} "
+            f"{m['params']/1e6:6.2f}M {m['model_bytes']/1e6:6.2f} {s1:>8s} {s10:>8s} {m['manifest_id']:>18s}"
+        )
+    return "\n".join(lines)
+
+
+def render_results_md(registry_path: Path = DEFAULT_REGISTRY, out_path: Path = DEFAULT_RESULTS_MD) -> None:
+    reg = load_registry(registry_path)
+    b = reg.get("baselines_1mb_50ch", {})
+    lines = [
+        "# Model Versions & Benchmark Results",
+        "",
+        "Generated from [models_registry.json](models_registry.json) via `encoder/model_registry.py --render-md`.  ",
+        "Binary weights stay local and gitignored under `encoder/artifacts/`.",
+        "",
+        "## 1. Held-Out 1 MB Mixed Benchmark (`5 books × 10 × 20 KiB`, `1,023,998 B` raw)",
+        "",
+        "| Model / Vault | Ref | PLM | Params / Size | Overall bpb | B1 | B2 | B3 | B4 | B5 | Manifest ID |",
+        "| --- | --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+    ]
+    for label, key in [("`zstd-dict` (112 KB)", "zstd_dict_112kb"), ("`fot-zstd` (`cl100k`)", "fot_zstd_cl100k")]:
+        if key in b:
+            d = b[key]
+            bb = d.get("by_book_bpb", {})
+            lines.append(
+                f"| {label} | `v0.0.1` | — | {d['overhead_bytes']/1e6:.2f} MB | `{d['overall_bpb']:.4f}` | "
+                f"`{bb.get('B1', 0):.3f}` | `{bb.get('B2', 0):.3f}` | `{bb.get('B3', 0):.3f}` | "
+                f"`{bb.get('B4', 0):.3f}` | `{bb.get('B5', 0):.3f}` | — |"
+            )
+    for m in reg.get("models", []):
+        e1 = m.get("eval_1mb_50ch")
+        if not e1:
+            continue
+        ov = e1.get("hybrid_bpb", e1.get("plm_only_bpb", e1.get("overall_bpb")))
+        bb = e1.get("by_book_bpb_hybrid") or e1.get("by_book_bpb_plm") or e1.get("by_book_bpb") or {}
+        ref = m.get("git_tag") or m.get("git_rev") or "-"
+        lines.append(
+            f"| `{m['id']}` | `{ref}` | v{m.get('plm_version', 1)} | {m['params']/1e6:.1f}M / {m['model_bytes']/1e6:.1f} MB | "
+            f"`{ov:.4f}` | `{bb.get('B1', 0):.3f}` | `{bb.get('B2', 0):.3f}` | `{bb.get('B3', 0):.3f}` | "
+            f"`{bb.get('B4', 0):.3f}` | `{bb.get('B5', 0):.3f}` | `{m['manifest_id']}` |"
+        )
+    solid = b.get("fot_xz_9e_solid_100mb_syncthing")
+    if solid:
+        lines.extend(["", f"- Solid non-random-access reference: `fot+xz:9e` solid `100 MB` `syncthing` = **`{solid['overall_bpb']:.4f} bpb`**."])
+
+    lines.extend([
+        "",
+        "## 2. 10 MB `syncthing` Packing Throughput & Compression (`500 × 20 KiB`, RTX 4050)",
+        "",
+        "| Model | `10 MB` bpb | Time | Throughput | GB/hr | Skip % | Peak VRAM |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ])
+    for m in reg.get("models", []):
+        e10 = m.get("eval_10mb_sync")
+        if not e10:
+            continue
+        sk = f"{e10['skip_pct']:.2f}%" if "skip_pct" in e10 else "—"
+        lines.append(
+            f"| `{m['id']}` | `{e10['bpb']:.4f}` | `{e10['pack_sec_rtx4050']:.2f} s` | "
+            f"`{e10['pack_kbps']:.1f} KB/s` | `{e10['gb_hr']:.2f}` | {sk} | `{e10['peak_vram_mb']} MiB` |"
+        )
+
+    lines.extend([
+        "",
+        "## 3. Full Real Library Packs",
+        "",
+        "| Model | Books / Chapters | Raw MB | Vault MB | `bpb` (frames / total) | `zstd-dict` MB | Skip % | Wall Time |",
+        "| --- | --- | ---: | ---: | --- | ---: | ---: | ---: |",
+    ])
+    for m in reg.get("models", []):
+        ef = m.get("eval_full_syncthing")
+        if not ef:
+            continue
+        lines.append(
+            f"| `{m['id']}` | {ef['books']:,} / {ef['chapters']:,} | `{ef['raw_mb']:.2f}` | `{ef['vault_mb']:.2f}` | "
+            f"`{ef['hybrid_bpb_frames']:.4f}` / `{ef['hybrid_bpb_total']:.4f}` | `{ef['zstd_only_mb']:.2f}` | "
+            f"{ef['skip_pct']:.2f}% | `{ef['wall_sec']:.1f} s` |"
+        )
+    lines.extend([
+        "",
+        "## 4. `catalog.redb` v1 → v2 (`5,643` books / `176,285` chapters)",
+        "",
+        "| Metric | Schema v1 (JSON rows) | Schema v2 (Binary slabs + delta-varint + lazy load) | Improvement |",
+        "| --- | ---: | ---: | ---: |",
+        "| Build time | `15,609 ms` | **`164 ms`** | **`95×` faster** |",
+        "| File size | `73 MB` | **`17 MB`** | **`4.3×` smaller** |",
+        "| Cold `search` (`x86_64`) | `33 ms` *(v1 eager)* | **`5 ms`** | **`6.6×` faster** |",
+        "",
+    ])
+    out_path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="pocketlib metadata-only model registry")
+    ap.add_argument("--registry", type=Path, default=DEFAULT_REGISTRY)
+    ap.add_argument("--list", action="store_true", help="Print compact model table")
+    ap.add_argument("--check", action="store_true", help="Verify local artifacts match pinned manifest_id + sha256")
+    ap.add_argument("--render-md", action="store_true", help="Regenerate encoder/MODEL_RESULTS.md from registry JSON")
+    ap.add_argument("--register", type=Path, default=None, help="Register a model_dir containing model_manifest.json")
+    ap.add_argument("--model-id", type=str, default=None)
+    args = ap.parse_args()
+
+    did_any = False
+    if args.register is not None:
+        entry = register_model(args.register, model_id=args.model_id, registry_path=args.registry)
+        print(f"[registry] registered {entry['id']} manifest_id={entry['manifest_id']}")
+        did_any = True
+    if args.check:
+        checked, errors = verify_local_artifacts(args.registry)
+        if errors:
+            for e in errors:
+                print(f"[registry] FAIL: {e}")
+            return 1
+        print(f"[registry] OK: {checked} local model manifests match pinned hashes")
+        did_any = True
+    if args.render_md:
+        render_results_md(args.registry)
+        print(f"[registry] rendered {DEFAULT_RESULTS_MD}")
+        did_any = True
+    if args.list or not did_any:
+        print(format_list(args.registry))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

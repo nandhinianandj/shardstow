@@ -600,6 +600,22 @@ class PlmBatchedEncoder:
                 meta[f"{nm}_rnd"] = torch.where(sh > 0, (torch.ones_like(sh) << torch.clamp(sh - 1, min=0)), torch.zeros_like(sh))
             self.layer_meta.append(meta)
 
+        self._use_triton = False
+        self._w_f32_t: dict[str, Any] = {}
+        if self.device.type == "cuda":
+            try:
+                import triton_plm as _tp
+                self._tp = _tp
+                self._use_triton = True
+                self._attn_lut_i32 = self.t["attn_exp_lut"].to(torch.int32).contiguous()
+                self._cdf_lut_i64 = self.t["cdf_exp_lut"].to(torch.int64).contiguous()
+                # Pre-cast exact transposed FP32 weights once (~64 MB VRAM for 16 MB INT8 model).
+                for k, v in self.t.items():
+                    if (k.endswith("_w") and k != "embed_w") and v.shape[-1] <= 1024:
+                        self._w_f32_t[k] = v.to(torch.float32).t().contiguous()
+            except ImportError:
+                pass
+
     def _rms_norm(self, x_i8: "Any", gamma_i32: "Any") -> "Any":
         import torch
         x64 = x_i8.to(torch.int64)
@@ -729,3 +745,281 @@ class PlmBatchedEncoder:
 
         body = enc.finish()
         return struct.pack("<I", len(tokens)) + body, skipped
+
+    def _rms_norm_f(self, x_i8: "Any", gamma_i32: "Any") -> "Any":
+        return self._rms_norm(x_i8, gamma_i32)
+
+    def _exact_mm_batched(self, x_i8: "Any", w_i8: "Any") -> "Any":
+        """Exact integer matmul `(..., K) @ (N, K)^T -> (..., N)` in int64."""
+        import torch
+        k = x_i8.shape[-1]
+        if k <= 1024:
+            prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+            torch.backends.cuda.matmul.allow_tf32 = False
+            try:
+                out = torch.matmul(x_i8.to(torch.float32), w_i8.to(torch.float32).t())
+            finally:
+                torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+            return out.to(torch.int64)
+        return torch.matmul(x_i8.to(torch.float64), w_i8.to(torch.float64).t()).to(torch.int64)
+
+    def _linear_batched(self, x_i8: "Any", layer_idx: int, nm: str) -> "Any":
+        import torch
+        p = f"l{layer_idx}.{nm}"
+        acc = self._exact_mm_batched(x_i8, self.t[f"{p}_w"])
+        m = self.t[f"{p}_m"]
+        meta = self.layer_meta[layer_idx]
+        prod = acc * m + meta[f"{nm}_rnd"]
+        out = torch.bitwise_right_shift(prod, meta[f"{nm}_sh"])
+        return torch.clamp(out, -127, 127).to(torch.int8)
+
+    def _rope_batched(self, x_i8: "Any") -> "Any":
+        """x_i8: (B, T, H, hd)."""
+        import torch
+        _, t_len, _, hd = x_i8.shape
+        half = hd // 2
+        c = self.t["rope_cos"][:t_len].to(torch.int64)[None, :, None, :]
+        s = self.t["rope_sin"][:t_len].to(torch.int64)[None, :, None, :]
+        v0 = x_i8[..., :half].to(torch.int64)
+        v1 = x_i8[..., half:].to(torch.int64)
+        rnd = 1 << 13
+        o0 = torch.clamp((v0 * c - v1 * s + rnd) >> 14, -127, 127).to(torch.int8)
+        o1 = torch.clamp((v0 * s + v1 * c + rnd) >> 14, -127, 127).to(torch.int8)
+        return torch.cat([o0, o1], dim=-1)
+
+    def prefill_batch_cdf_bounds(
+        self,
+        in_ids_bt: np.ndarray,
+        target_ids_bt: np.ndarray,
+        cdf_sub_batch: int = 4,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Exact batched GPU/CPU forward returning ONLY `(lo_u32, hi_u32)` of shape `(B, T)`.
+
+        Avoids copying `(B, T, V)` int32 logits to CPU (4,096x less PCIe traffic for V=8192),
+        uses exact split-FP32 `w @ v` for `T <= 512` (32x faster than FP64 on consumer GPUs),
+        and guarantees bit-exact equality with `prefill_chunk_logits` + `cdf_interval_from_logits`.
+        """
+        import torch
+        cfg = self.cfg
+        b_sz, t_len = in_ids_bt.shape
+        hd = cfg.head_dim
+        g = cfg.n_heads // cfg.n_kv_heads
+        q_end = cfg.n_heads * hd
+        k_end = q_end + cfg.n_kv_heads * hd
+        exp_lut = self.t["attn_exp_lut"].to(torch.int64)
+        cdf_lut_i64 = self.t["cdf_exp_lut"].to(torch.int64)
+        silu_lut = self.t["silu_lut"]
+        v_sz = cfg.vocab_size
+        rem = self.rem
+
+        idx = torch.from_numpy(np.ascontiguousarray(in_ids_bt, dtype=np.int64)).to(self.device)
+        tgt_all = torch.from_numpy(np.ascontiguousarray(target_ids_bt, dtype=np.int64)).to(self.device)
+        x = self.t["embed_w"][idx]  # (B, T, D) int8
+        causal = torch.triu(torch.ones((t_len, t_len), dtype=torch.bool, device=self.device), diagonal=1)
+        arange_v = torch.arange(v_sz, dtype=torch.int64, device=self.device).view(1, 1, v_sz)
+
+        prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = False
+        try:
+            with torch.no_grad():
+                if self._use_triton:
+                    tp = self._tp
+                    for l in range(cfg.n_layers):
+                        p = f"l{l}"
+                        xn = tp.rms_norm_i8_triton(x, self.t[f"{p}.g1"], cfg.eps_int, cfg.norm_shift)
+                        xn_f32 = xn.to(torch.float32)
+                        qkv_acc = torch.matmul(xn_f32, self._w_f32_t[f"{p}.qkv_w"])
+                        qkv = tp.requant_f32_to_i8_triton(qkv_acc, self.t[f"{p}.qkv_m"], self.t[f"{p}.qkv_sh"])
+                        q = tp.rms_norm_rope_bhtd_triton(
+                            qkv[..., :q_end].view(b_sz, t_len, cfg.n_heads, hd),
+                            self.t[f"{p}.gq"],
+                            self.t["rope_cos"],
+                            self.t["rope_sin"],
+                            cfg.eps_int,
+                            cfg.norm_shift,
+                        )
+                        k = tp.rms_norm_rope_bhtd_triton(
+                            qkv[..., q_end:k_end].view(b_sz, t_len, cfg.n_kv_heads, hd),
+                            self.t[f"{p}.gk"],
+                            self.t["rope_cos"],
+                            self.t["rope_sin"],
+                            cfg.eps_int,
+                            cfg.norm_shift,
+                        )
+                        v = qkv[..., k_end:].view(b_sz, t_len, cfg.n_kv_heads, hd).transpose(1, 2)
+                        k_rep = k.repeat_interleave(g, dim=1) if g > 1 else k
+                        dots_f32 = torch.matmul(q.to(torch.float32), k_rep.to(torch.float32).transpose(-1, -2))
+                        attn_out = tp.softmax_wv_exact_triton(
+                            dots_f32, v, self._attn_lut_i32, cfg.attn_shift, cfg.n_heads, cfg.n_kv_heads
+                        )
+                        ao_acc = torch.matmul(attn_out.to(torch.float32), self._w_f32_t[f"{p}.o_w"])
+                        ao = tp.requant_f32_to_i8_triton(ao_acc, self.t[f"{p}.o_m"], self.t[f"{p}.o_sh"])
+                        x = torch.clamp(x.to(torch.int16) + ao.to(torch.int16), -127, 127).to(torch.int8)
+
+                        xn2 = tp.rms_norm_i8_triton(x, self.t[f"{p}.g2"], cfg.eps_int, cfg.norm_shift)
+                        xn2_f32 = xn2.to(torch.float32)
+                        gate = tp.requant_f32_to_i8_triton(
+                            torch.matmul(xn2_f32, self._w_f32_t[f"{p}.gate_w"]),
+                            self.t[f"{p}.gate_m"],
+                            self.t[f"{p}.gate_sh"],
+                        )
+                        up = tp.requant_f32_to_i8_triton(
+                            torch.matmul(xn2_f32, self._w_f32_t[f"{p}.up_w"]),
+                            self.t[f"{p}.up_m"],
+                            self.t[f"{p}.up_sh"],
+                        )
+                        mid = tp.silu_mul_i8_triton(gate, up, silu_lut)
+                        dn_acc = torch.matmul(mid.to(torch.float32), self._w_f32_t[f"{p}.down_w"])
+                        dn = tp.requant_f32_to_i8_triton(dn_acc, self.t[f"{p}.down_m"], self.t[f"{p}.down_sh"])
+                        x = torch.clamp(x.to(torch.int16) + dn.to(torch.int16), -127, 127).to(torch.int8)
+
+                    xf = tp.rms_norm_i8_triton(x, self.t["final_gamma"], cfg.eps_int, cfg.norm_shift)
+                    lo_out = torch.empty((b_sz, t_len), dtype=torch.int32, device=self.device)
+                    hi_out = torch.empty((b_sz, t_len), dtype=torch.int32, device=self.device)
+                    for bs0 in range(0, b_sz, cdf_sub_batch):
+                        bs1 = min(b_sz, bs0 + cdf_sub_batch)
+                        logits_f32 = torch.matmul(xf[bs0:bs1].to(torch.float32), self._w_f32_t["head_w"])
+                        lo_s, hi_s = tp.cdf_bounds_triton(
+                            logits_f32, tgt_all[bs0:bs1], self._cdf_lut_i64, v_sz, rem, cfg.logit_shift
+                        )
+                        lo_out[bs0:bs1] = lo_s
+                        hi_out[bs0:bs1] = hi_s
+                    return lo_out.cpu().numpy().view(np.uint32), hi_out.cpu().numpy().view(np.uint32)
+
+                for l in range(cfg.n_layers):
+                    p = f"l{l}"
+                    xn = self._rms_norm(x, self.t[f"{p}.g1"])
+                    qkv = self._linear_batched(xn, l, "qkv")
+                    q = self._rope_batched(
+                        self._rms_norm(qkv[..., :q_end].view(b_sz, t_len, cfg.n_heads, hd), self.t[f"{p}.gq"])
+                    ).transpose(1, 2)  # (B, H, T, hd)
+                    k = self._rope_batched(
+                        self._rms_norm(qkv[..., q_end:k_end].view(b_sz, t_len, cfg.n_kv_heads, hd), self.t[f"{p}.gk"])
+                    ).transpose(1, 2)  # (B, n_kv, T, hd)
+                    v = qkv[..., k_end:].view(b_sz, t_len, cfg.n_kv_heads, hd).transpose(1, 2)
+                    if g > 1:
+                        k = k.repeat_interleave(g, dim=1)
+                        v = v.repeat_interleave(g, dim=1)
+
+                    # Exact dot products (hd <= 1024 -> exact in IEEE FP32 with TF32 off)
+                    dots = torch.matmul(q.to(torch.float32), k.to(torch.float32).transpose(-1, -2)).to(torch.int64)
+                    scores = torch.bitwise_right_shift(dots, cfg.attn_shift)
+                    masked = scores.masked_fill(causal.view(1, 1, t_len, t_len), -(1 << 60))
+                    mx = masked.amax(dim=-1, keepdim=True)
+                    diff = torch.clamp(mx - scores, min=0, max=255)
+                    w = exp_lut[diff].masked_fill(causal.view(1, 1, t_len, t_len), 0)
+                    sum_w = w.sum(dim=-1, keepdim=True)
+
+                    if t_len <= 512:
+                        # Exact split-FP32: w <= 65536 => w_lo in [0,255], w_hi in [0,256];
+                        # max |dot| = 512 * 256 * 127 = 16,646,144 < 2^24 (strictly exact!).
+                        w_lo = (w & 0xFF).to(torch.float32)
+                        w_hi = torch.bitwise_right_shift(w, 8).to(torch.float32)
+                        v_f32 = v.to(torch.float32)
+                        acc_v = torch.matmul(w_lo, v_f32).to(torch.int64) + (
+                            torch.matmul(w_hi, v_f32).to(torch.int64) << 8
+                        )
+                    else:
+                        acc_v = torch.matmul(w.to(torch.float64), v.to(torch.float64)).to(torch.int64)
+                    out_h = torch.clamp(torch.div(acc_v, sum_w, rounding_mode="trunc"), -127, 127).to(torch.int8)
+                    attn_out = out_h.transpose(1, 2).contiguous().view(b_sz, t_len, cfg.n_heads * hd)
+                    ao = self._linear_batched(attn_out, l, "o")
+                    x = torch.clamp(x.to(torch.int32) + ao.to(torch.int32), -127, 127).to(torch.int8)
+
+                    xn2 = self._rms_norm(x, self.t[f"{p}.g2"])
+                    gate = self._linear_batched(xn2, l, "gate")
+                    up = self._linear_batched(xn2, l, "up")
+                    g_act = silu_lut[gate.to(torch.int64) + 128].to(torch.int32)
+                    mid = torch.clamp(torch.bitwise_right_shift(g_act * up.to(torch.int32), 7), -127, 127).to(torch.int8)
+                    dn = self._linear_batched(mid, l, "down")
+                    x = torch.clamp(x.to(torch.int32) + dn.to(torch.int32), -127, 127).to(torch.int8)
+
+                xf = self._rms_norm(x, self.t["final_gamma"])
+                lo_out = torch.empty((b_sz, t_len), dtype=torch.int64, device=self.device)
+                hi_out = torch.empty((b_sz, t_len), dtype=torch.int64, device=self.device)
+                lsh = cfg.logit_shift
+                rnd_l = self.rnd_logit
+
+                # Sub-batch LM head + CDF reduction to bound peak VRAM cleanly even at large batch_chunks.
+                for bs0 in range(0, b_sz, cdf_sub_batch):
+                    bs1 = min(b_sz, bs0 + cdf_sub_batch)
+                    logits = self._exact_mm_batched(xf[bs0:bs1], self.t["head_w"]).to(torch.int32)
+                    mx_l = logits.amax(dim=-1, keepdim=True)
+                    best_idx = torch.where(logits == mx_l, arange_v, v_sz).amin(dim=-1)
+                    delta = mx_l.to(torch.int64) - logits.to(torch.int64)
+                    if lsh > 0:
+                        delta = torch.bitwise_right_shift(delta + rnd_l, lsh)
+                    delta = torch.clamp(delta, 0, 255)
+                    weights = cdf_lut_i64[delta]
+                    sum_w = weights.sum(dim=-1, keepdim=True)
+                    extra = torch.div(weights * rem, sum_w, rounding_mode="floor")
+                    leftover = rem - extra.sum(dim=-1)
+                    tgt = tgt_all[bs0:bs1]
+                    mask_lt = arange_v < tgt.unsqueeze(-1)
+                    lo = tgt + (extra * mask_lt).sum(dim=-1) + torch.where(best_idx < tgt, leftover, 0)
+                    tok_extra = extra.gather(-1, tgt.unsqueeze(-1)).squeeze(-1) + torch.where(best_idx == tgt, leftover, 0)
+                    lo_out[bs0:bs1] = lo
+                    hi_out[bs0:bs1] = lo + 1 + tok_extra
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+
+        return lo_out.cpu().numpy().astype(np.uint32), hi_out.cpu().numpy().astype(np.uint32)
+
+    def encode_chapters_batch(
+        self,
+        chapters_tokens: list[list[int]],
+        bos_id: int = 0,
+        batch_chunks: int = 16,
+        workers: int = 8,
+    ) -> list[tuple[bytes, int]]:
+        """Encode many chapters using batched exact GPU CDF bounds + multithreaded C11 `fast_cdf`."""
+        from concurrent.futures import ThreadPoolExecutor
+        from fast_cdf import pack_chapter_fast
+
+        cfg = self.cfg
+        ms = cfg.max_seq_len
+        jobs: list[tuple[int, int, int]] = []  # (chapter_idx, base, real_len)
+        in_rows: list[np.ndarray] = []
+        tgt_rows: list[np.ndarray] = []
+
+        for ci, toks in enumerate(chapters_tokens):
+            for base in range(0, len(toks), ms):
+                chunk = toks[base:base + ms]
+                rlen = len(chunk)
+                prev_lead = bos_id if base == 0 else toks[base - 1]
+                in_arr = np.zeros(ms, dtype=np.int64)
+                tgt_arr = np.zeros(ms, dtype=np.int64)
+                in_arr[0] = prev_lead
+                if rlen > 1:
+                    in_arr[1:rlen] = chunk[:-1]
+                tgt_arr[:rlen] = chunk
+                jobs.append((ci, base, rlen))
+                in_rows.append(in_arr)
+                tgt_rows.append(tgt_arr)
+
+        lo_per_ch = [np.empty(len(t), dtype=np.uint32) for t in chapters_tokens]
+        hi_per_ch = [np.empty(len(t), dtype=np.uint32) for t in chapters_tokens]
+
+        for j0 in range(0, len(jobs), batch_chunks):
+            j1 = min(len(jobs), j0 + batch_chunks)
+            in_bt = np.stack(in_rows[j0:j1], axis=0)
+            tgt_bt = np.stack(tgt_rows[j0:j1], axis=0)
+            lo_bt, hi_bt = self.prefill_batch_cdf_bounds(in_bt, tgt_bt)
+            for k, (ci, base, rlen) in enumerate(jobs[j0:j1]):
+                lo_per_ch[ci][base:base + rlen] = lo_bt[k, :rlen]
+                hi_per_ch[ci][base:base + rlen] = hi_bt[k, :rlen]
+
+        def _finish(ci: int) -> tuple[bytes, int]:
+            return pack_chapter_fast(
+                np.asarray(chapters_tokens[ci], dtype=np.int32),
+                lo_per_ch[ci],
+                hi_per_ch[ci],
+                cfg.vocab_size,
+                cfg.ngram_order,
+                cfg.skip_entropy_q16,
+            )
+
+        if workers > 1 and len(chapters_tokens) > 1:
+            with ThreadPoolExecutor(max_workers=min(workers, len(chapters_tokens))) as pool:
+                return list(pool.map(_finish, range(len(chapters_tokens))))
+        return [_finish(ci) for ci in range(len(chapters_tokens))]

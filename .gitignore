@@ -10,8 +10,9 @@
 !/bench/corpora/manifest.json
 /bench/results/work/
 
-# Encoder isolated cu124 venv and trained artifacts
+# Encoder isolated cu124 venv, compiled helper cache, and trained artifacts
 /encoder/.venv/
+/encoder/.cache/
 /encoder/artifacts/
 
 # Local test bundles

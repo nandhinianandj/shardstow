@@ -122,6 +122,9 @@ def main() -> int:
     ap.add_argument("--fot-bin", type=Path, default=DEFAULT_FOT_BIN)
     ap.add_argument("--fot-vocab", type=Path, default=DEFAULT_FOT_VOCAB)
     ap.add_argument("--fot-table", type=Path, default=DEFAULT_FOT_TABLE)
+    ap.add_argument("--batch-chunks", type=int, default=8, help="GPU chunk batch size for batched PLM1 packing")
+    ap.add_argument("--cdf-workers", type=int, default=8, help="CPU threads for C11 fast_cdf arithmetic coding")
+    ap.add_argument("--legacy-pack", action="store_true", help="Use single-chunk pure-Python reference packer")
     args = ap.parse_args()
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -137,6 +140,7 @@ def main() -> int:
     fallback_counts = {"ilogs-qwen3": 0, "fot-zstd": 0, "zstd-dict": 0, "raw": 0}
     fot_assets_to_write: list[tuple[str, bytes]] = []
 
+    precomputed_frames: list[tuple[int, int, bytes]] | None = None
     if args.codec == "zstd-dict":
         samples = [r["text"].encode("utf-8") for r in rows[:2000]]
         if len(samples) >= 8 and sum(len(s) for s in samples) >= 32 * 1024:
@@ -185,13 +189,8 @@ def main() -> int:
                     args.fot_bin, args.fot_vocab, args.fot_table, args.zstd_level
                 )
 
-        def encode_plm(b: bytes) -> tuple[int, int, bytes]:
-            text = b.decode("utf-8")
-            tids = tok.encode(text).ids
-            payload, sk = runner.encode_tokens(tids, bos_id=0)
-            stats["tokens"] += len(tids)
-            stats["skipped"] += sk
-            best_cid, best_mid, best_payload = 3, plm_manifest_id, payload
+        def pick_best(b: bytes, plm_payload: bytes) -> tuple[int, int, bytes]:
+            best_cid, best_mid, best_payload = 3, plm_manifest_id, plm_payload
             if zstd_cctx is not None:
                 z_payload = zstd_cctx.compress(b)
                 if len(z_payload) <= len(best_payload):
@@ -214,7 +213,31 @@ def main() -> int:
             if src.resolve() != dst.resolve():
                 dst.write_bytes(src.read_bytes())
 
-        encode_fn = encode_plm
+        if not args.legacy_pack:
+            raw_list = [r["text"].encode("utf-8") for r in rows]
+            tok_encs = tok.encode_batch([r["text"] for r in rows])
+            chapters_tokens = [e.ids for e in tok_encs]
+            stats["tokens"] = sum(len(t) for t in chapters_tokens)
+            plm_results = runner.encode_chapters_batch(
+                chapters_tokens,
+                bos_id=0,
+                batch_chunks=args.batch_chunks,
+                workers=args.cdf_workers,
+            )
+            precomputed_frames = []
+            for raw_b, (plm_payload, sk) in zip(raw_list, plm_results):
+                stats["skipped"] += sk
+                precomputed_frames.append(pick_best(raw_b, plm_payload))
+            encode_fn = lambda _b: (0, 0, b"")  # unused when precomputed_frames is set
+        else:
+            def encode_plm(b: bytes) -> tuple[int, int, bytes]:
+                text = b.decode("utf-8")
+                tids = tok.encode(text).ids
+                payload, sk = runner.encode_tokens(tids, bos_id=0)
+                stats["tokens"] += len(tids)
+                stats["skipped"] += sk
+                return pick_best(b, payload)
+            encode_fn = encode_plm
     else:
         raise NotImplementedError(
             f"GPU batched packing for '{args.codec}' requires trained integer weights in --model-dir (Gate 2 step)"
@@ -227,9 +250,12 @@ def main() -> int:
     raw_total = 0
 
     with vault_path.open("wb") as vf:
-        for r in rows:
+        for idx_r, r in enumerate(rows):
             raw = r["text"].encode("utf-8")
-            frame_codec_id, frame_manifest_id, payload = encode_fn(raw)
+            if precomputed_frames is not None:
+                frame_codec_id, frame_manifest_id, payload = precomputed_frames[idx_r]
+            else:
+                frame_codec_id, frame_manifest_id, payload = encode_fn(raw)
             frame = pack_nlb1_frame(frame_codec_id, 0, frame_manifest_id, raw, payload)
             vf.write(frame)
 

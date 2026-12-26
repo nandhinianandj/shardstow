@@ -10,8 +10,7 @@ default = ["zstd-dict"]
 zstd-dict = ["dep:zstd"]
 codec-fot = ["zstd-dict"]
 codec-ilogs = []
-codec-nacrith = []
-full-cpu = ["zstd-dict", "codec-fot", "codec-ilogs", "codec-nacrith"]
+full-cpu = ["zstd-dict", "codec-fot", "codec-ilogs"]
 
 [dependencies]
 bytes.workspace = true

@@ -10,11 +10,14 @@ import argparse
 import hashlib
 import html
 import json
+import posixpath
 import re
 import zipfile
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Iterable
+from urllib.parse import unquote
+import xml.etree.ElementTree as ET
 
 from metadata import (
     BookMetadata,
@@ -184,21 +187,104 @@ def extract_mobi_bytes_to_md(data: bytes) -> tuple[str, str]:
     return parser.md(), "ok"
 
 
+def _local_xml_tag(tag: str) -> str:
+    if "}" in tag:
+        return tag.rsplit("}", 1)[1].lower()
+    if ":" in tag:
+        return tag.rsplit(":", 1)[1].lower()
+    return tag.lower()
+
+
+def _resolve_epub_spine_paths(zf: zipfile.ZipFile) -> list[str]:
+    """Return EPUB content archive member paths in true OPF `<spine>` reading order."""
+    names = zf.namelist()
+    name_set = set(names)
+    lower_map = {n.lower(): n for n in names}
+
+    opf_path = ""
+    if "META-INF/container.xml" in name_set:
+        try:
+            croot = ET.fromstring(zf.read("META-INF/container.xml"))
+            for elem in croot.iter():
+                if _local_xml_tag(elem.tag) == "rootfile":
+                    fp = elem.attrib.get("full-path", "").strip()
+                    if fp:
+                        opf_path = unquote(fp).replace("\\", "/").lstrip("/")
+                        break
+        except ET.ParseError:
+            opf_path = ""
+
+    if not opf_path or (opf_path not in name_set and opf_path.lower() not in lower_map):
+        opf_path = next((n for n in sorted(names) if n.lower().endswith(".opf")), "")
+
+    if opf_path:
+        actual_opf = opf_path if opf_path in name_set else lower_map.get(opf_path.lower(), "")
+        if actual_opf:
+            try:
+                root = ET.fromstring(zf.read(actual_opf))
+                opf_dir = posixpath.dirname(actual_opf)
+                manifest: dict[str, tuple[str, str]] = {}
+                spine_ids: list[str] = []
+                for elem in root.iter():
+                    tag = _local_xml_tag(elem.tag)
+                    if tag == "item":
+                        iid = elem.attrib.get("id", "").strip()
+                        href = elem.attrib.get("href", "").strip()
+                        mtype = elem.attrib.get("media-type", "").lower()
+                        if iid and href:
+                            clean_href = unquote(href.split("#", 1)[0]).replace("\\", "/")
+                            joined = posixpath.normpath(posixpath.join(opf_dir, clean_href)).lstrip("/")
+                            manifest[iid] = (joined, mtype)
+                    elif tag == "itemref":
+                        idref = elem.attrib.get("idref", "").strip()
+                        if idref:
+                            spine_ids.append(idref)
+                ordered: list[str] = []
+                seen: set[str] = set()
+                for idref in spine_ids:
+                    item = manifest.get(idref)
+                    if not item:
+                        continue
+                    cand, mtype = item
+                    member = cand if cand in name_set else lower_map.get(cand.lower())
+                    if not member or member in seen:
+                        continue
+                    if (
+                        member.lower().endswith((".xhtml", ".html", ".htm"))
+                        or "xhtml" in mtype
+                        or "html" in mtype
+                    ):
+                        ordered.append(member)
+                        seen.add(member)
+                if ordered:
+                    return ordered
+            except ET.ParseError:
+                pass
+
+    return sorted(n for n in names if n.lower().endswith((".xhtml", ".html", ".htm")))
+
+
+def extract_epub_bytes_to_md(data: bytes) -> str:
+    """Extract EPUB bytes into canonical Markdown strictly following OPF `<spine>` order."""
+    import io
+    parts: list[str] = []
+    with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
+        for name in _resolve_epub_spine_paths(zf):
+            p = _EpubXhtmlToMd()
+            p.feed(zf.read(name).decode("utf-8", errors="replace"))
+            md = p.md()
+            if md:
+                parts.append(md)
+    return _normalize_md("\n\n".join(parts))
+
+
 def _read_source(path: Path, ocr_backend: str) -> tuple[str, bool]:
     ext = path.suffix.lower()
     if ext in {".md", ".txt"}:
         raw = path.read_text("utf-8", errors="replace")
         return _normalize_md(_strip_pg_boilerplate(raw)), False
     if ext == ".epub":
-        parts: list[str] = []
-        with zipfile.ZipFile(path, "r") as zf:
-            for name in sorted(n for n in zf.namelist() if n.lower().endswith((".xhtml", ".html", ".htm"))):
-                p = _EpubXhtmlToMd()
-                p.feed(zf.read(name).decode("utf-8", errors="replace"))
-                md = p.md()
-                if md:
-                    parts.append(md)
-        return _normalize_md("\n\n".join(parts)), False
+        return extract_epub_bytes_to_md(path.read_bytes()), False
     if ext == ".mobi":
         md, status = extract_mobi_bytes_to_md(path.read_bytes())
         if status != "ok":

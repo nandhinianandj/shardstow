@@ -9,7 +9,7 @@
 | ID | Decision | Locked Choice (v1.0) | Future Roadmap Hook |
 | :--- | :--- | :--- | :--- |
 | **D1** | **Fidelity Contract** | **Canonical Markdown** (lossless *after* ingest normalization) + optional AVIF/JXL `media.pack` sidecar | Byte-exact raw mode kept for plain-text benchmarks only |
-| **D2** | **Neural Backbone** | **Swappable / configurable build targets** via Cargo features + `ColdCodec` trait + pinned `model_manifest_hash` | Gate 0 benchmark picks v1 default (`ilogs-qwen3` vs `nacrith-135m`) |
+| **D2** | **Neural Backbone** | **Swappable / configurable build targets** via Cargo features + `ColdCodec` trait + pinned `model_manifest_hash` | **Locked v1 default:** custom from-scratch integer-only **`PLM1`/`PLM2`** compact Qwen3-style LM (`15.7M` / `40.9M`, `codec_id = 3`) + `CDF-24` + online `1–4`-gram skip |
 | **D3** | **Determinism** | **Strict integer-only math** (int weights, int KV cache, fixed-point softmax/CDF) across CUDA, x86-64 AVX2, and ARM64 NEON | Reference scalar fallback for cross-ISA verification CI |
 | **D4** | **Language Scope** | **English prose first** (maximum bits-per-byte density) | Multilingual / Tamil profiles enabled via D2 swappable codec + tokenizer manifests |
 | **D5** | **Search & Reading UX** | **Metadata + Author + TOC + Tag FTS** (`catalog.redb`) + **Single-Book Checkout** (export to `.md` / `.epub` for external readers/note-taking) | Full-text body index & semantic vector search reserved for non-USB desktop/server builds |
@@ -39,9 +39,8 @@ shardstow/
 │   │                         #   CRC32 tee-streamer, .md/.epub exporter
 │   ├── shardstow-codecs/     # Feature-gated codec implementations:
 │   │   ├── zstd_dict.rs      #   [default] Trained-dictionary zstd
-│   │   ├── fot_zstd.rs       #   [feature: codec-fot] Frequency-Ordered Tokenization + zstd/xz
-│   │   ├── ilogs_int.rs      #   [feature: codec-ilogs] Pruned Qwen3 integer decoder
-│   │   └── nacrith_int.rs    #   [feature: codec-nacrith] 135M + CDF-24 + N-gram skip decoder
+│   │   ├── fot_zstd.rs       #   [feature: codec-fot] Frequency-Ordered Tokenization + zstd
+│   │   └── ilogs_int.rs      #   [feature: codec-ilogs] Deterministic integer PLM1/PLM2 (15.7M/40.9M) + CDF-24 + N-gram skip
 │   ├── shardstow-usb/        # Static binary (Linux x86_64 & Android aarch64):
 │   │                         #   Max-compression reader, local HTTP streamer, book exporter
 │   ├── shardstow-server/     # Desktop/Server binary (Linux):
@@ -69,7 +68,7 @@ shardstow/
 
 ~~~text
 [0..4]   magic            [u8; 4] = "NLB1"
-[4]      codec_id         u8      (0=raw, 1=zstd-dict, 2=fot-zstd, 3=ilogs-qwen3, 4=nacrith-135m, 255=custom)
+[4]      codec_id         u8      (0=raw, 1=zstd-dict, 2=fot-zstd, 3=ilogs-qwen3/PLM1-PLM2, 4=reserved, 255=custom)
 [5]      flags            u8      (bit 0: is_delta, bit 1: chunked_stream, bit 2: has_media_ref)
 [6..14]  manifest_id      u64 LE  (first 8 bytes of SHA-256 of model_manifest.json or zstd dict)
 [14..18] raw_len          u32 LE  (expected uncompressed UTF-8 byte length)
@@ -89,8 +88,9 @@ Every codec implements `pack(&[u8], manifest_id) -> Bytes` and `unpack_stream(pa
 
 ## 5. Open-Source Reuse & Cannibalization Plan
 
-* **Voyage AI `ilogs` (Apache-2.0):** Reuse layer-pruning/distillation recipe, 4,096 token-pair table structure, deterministic integer math contract, and GPU batched arithmetic coder. Replace coding-agent-log weights with English prose weights.
-* **`Nacrith` (Research reference):** Extract **24-bit CDF arithmetic coding** (eliminates vocab-floor bit waste) and **online 1–4-gram confidence skipping** (skips 30–70% of neural calls on predictable prose — critical for Android/CPU speed).
+* **v1 Neural Default — Custom `PLM1` / `PLM2` (`codec_id = 3`):** Compact Qwen3-style causal LMs trained from scratch on mixed English prose/ebooks (`15.7M` / `19.1 MB` `PLM2` and `40.9M` / `49.7 MB` `PLM2` with `int16` residual streams and `int8` weights/KV). Replaces the oversized Gate 0 `368M` (`412 MB`) and `135M` (`274 MB`) baselines while retaining the deterministic integer contract, `CDF-24` arithmetic coding, and online `1–4`-gram confidence skipping.
+* **Voyage AI `ilogs` (Apache-2.0, reference):** Borrowed deterministic integer math contract and GPU batched arithmetic coding direction (v1 ships custom from-scratch `PLM1`/`PLM2` weights rather than pruned `imodels/ilogs-lm` `368M`).
+* **`Nacrith` (Research reference only):** Borrowed **24-bit CDF arithmetic coding** (`CDF_TOTAL = 1 << 24`) and **online 1–4-gram confidence skipping** concepts. FP16 GPU→CPU diverged in Gate 0 (`SHA256 OK = False`); `codec_id = 4` remains reserved on the wire with no stub crate feature compiled.
 * **`llm.asm` (Architecture patterns only):** Borrow contiguous head-major KV cache, zero-allocation decode loop, and INT8xINT8 SIMD principles — reimplemented portably across x86-64 AVX2 and ARM64 NEON (not x86-only assembly).
 * **`avocardio/fot` (Open C):** Wrap as `codec-fot` for classical SOTA benchmarking and fallback on tiny chapters/non-prose blobs.
 * **Local VLM OCR (`Qwen3-VL-4B` / `Granite Vision 4.1`):** Used strictly in offline `encoder/ingest_diet.py` for image-only scanned PDFs.
@@ -99,7 +99,7 @@ Every codec implements `pack(&[u8], manifest_id) -> Bytes` and `unpack_stream(pa
 
 ## 6. Execution Gates (Strict Sequential Order)
 
-* **Gate 0 — Pre-Build Benchmark (Local Linux):** Benchmark `zstd -19`, `xz -9e`, `fot + xz`, default `ilogs`, and `Nacrith` on a **100 MB clean Gutenberg prose slice** + **100 MB messy PDF/EPUB sample**. Record data MB, total USB MB (with model), bpb, GPU encode min/100 MB, and 20 KB chapter decode speed on Ryzen 9 CPU. *Output: Lock v1 neural default (`ilogs-qwen3` vs `nacrith-135m` hybrid).*
-* **Gate 1 — Shippable `.nlib` Core + Checkout Exporter (Rust):** Build `shardstow-core` + `shardstow-usb` (`zstd-dict`, `fot`, `MockSlowCodec`), `catalog.redb`, streaming HTTP preview, `.md`/`.epub` checkout export, CRC32 corruption tests, and cross-compile check for `aarch64-linux-android`.
-* **Gate 2 — Prose Neural Codec & Cross-ISA Determinism:** Train/prune the Gate 0 winner on English book prose, implement the deterministic integer Rust/C decoder (`AVX2` + `NEON` + `scalar`), and pass bit-exact round-trip CI (CUDA encode -> x86-64 & ARM64 decode).
+* **Gate 0 — Pre-Build Benchmark (Complete):** Benchmarked `zstd -19`, `xz -9e`, `fot + xz`, `ilogs-default` (`368M`), and `Nacrith-135M` (`f16`). Confirmed FP16 diverges and `368M`/`135M` exceed USB/mobile budgets, locking the custom integer-only `PLM1`/`PLM2` direction (`codec_id = 3`).
+* **Gate 1 — Shippable `.nlib` Core + Checkout Exporter (Complete):** Built `shardstow-core` + `shardstow-usb` (`zstd-dict`, `fot`, `MockSlowCodec`), `catalog.redb`, streaming HTTP preview, `.md`/`.epub` checkout export, CRC32 corruption tests, and `aarch64-linux-android` cross-builds.
+* **Gate 2 — Prose Neural Codec & Cross-ISA Determinism (In Progress):** Trained custom from-scratch `PLM1`/`PLM2` (`15.7M` / `40.9M`) on English book prose with deterministic integer Rust decoder (`AVX2` + `NEON`/`SDOT` + `scalar`); automated cross-ISA CI remains open.
 * **Gate 3 — Ingest Diet Pipeline & USB Flagship Demo:** Run `ingest_diet.py` + `pack_vault.py` on a multi-GB reference library, flash a real pen drive, test live on Linux + Android (Termux/OTG), and publish the reproducible teardown + weights.

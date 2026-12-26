@@ -1,8 +1,9 @@
 use std::ffi::CString;
-use std::io::{Cursor, Read};
+use std::fs::File;
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bytes::Bytes;
 use futures_util::stream;
@@ -239,6 +240,29 @@ impl FotAssets {
     }
 
     /// Look up `cl100k_base.vocab` (+ optional `cl100k_base.table`) in `dir` or `dir/fot`.
+    /// Load and validate `FOTV`/`FOTT` directly from open `File` handles (e.g. Android SAF fds)
+    /// without copying assets into app storage (uses `/proc/self/fd/<fd>` on Unix/Android).
+    #[cfg(unix)]
+    pub fn load_from_files(
+        vocab_file: &mut File,
+        table_file: Option<&mut File>,
+    ) -> Result<(Arc<Self>, u64), CodecError> {
+        use std::os::unix::io::AsRawFd;
+        vocab_file
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| CodecError::Decompress(format!("seek FOT vocab fd: {e}")))?;
+        let vocab_path = PathBuf::from(format!("/proc/self/fd/{}", vocab_file.as_raw_fd()));
+        let table_path = match table_file {
+            Some(tf) => {
+                tf.seek(SeekFrom::Start(0))
+                    .map_err(|e| CodecError::Decompress(format!("seek FOT table fd: {e}")))?;
+                Some(PathBuf::from(format!("/proc/self/fd/{}", tf.as_raw_fd())))
+            }
+            None => None,
+        };
+        Self::load(&vocab_path, table_path.as_deref())
+    }
+
     pub fn from_dir(dir: &Path) -> Result<(Arc<Self>, u64), CodecError> {
         let candidates = [dir.to_path_buf(), dir.join("fot")];
         for base in &candidates {
@@ -481,6 +505,11 @@ enum FotSource {
         dir: PathBuf,
         cell: Arc<OnceLock<Result<(Arc<FotAssets>, u64), String>>>,
     },
+    #[cfg(unix)]
+    LazyFiles {
+        files: Arc<Mutex<Option<(File, Option<File>)>>>,
+        cell: Arc<OnceLock<Result<(Arc<FotAssets>, u64), String>>>,
+    },
 }
 
 /// In-process `avocardio/fot` (Frequency-Ordered Tokenization) + bundled `zstd` codec (`codec_id = 2`).
@@ -522,6 +551,17 @@ impl FotZstdCodec {
         }
     }
 
+    #[cfg(unix)]
+    pub fn lazy_from_files(vocab_file: File, table_file: Option<File>, zstd_level: i32) -> Self {
+        Self {
+            source: FotSource::LazyFiles {
+                files: Arc::new(Mutex::new(Some((vocab_file, table_file)))),
+                cell: Arc::new(OnceLock::new()),
+            },
+            zstd_level,
+        }
+    }
+
     fn resolve_assets(&self) -> Result<(Arc<FotAssets>, u64), CodecError> {
         match &self.source {
             FotSource::Unloaded => Err(CodecError::Decompress(
@@ -530,6 +570,22 @@ impl FotZstdCodec {
             FotSource::Loaded(a, mid) => Ok((Arc::clone(a), *mid)),
             FotSource::Lazy { dir, cell } => {
                 let res = cell.get_or_init(|| FotAssets::from_dir(dir).map_err(|e| e.to_string()));
+                match res {
+                    Ok((a, mid)) => Ok((Arc::clone(a), *mid)),
+                    Err(e) => Err(CodecError::Decompress(e.clone())),
+                }
+            }
+            #[cfg(unix)]
+            FotSource::LazyFiles { files, cell } => {
+                let res = cell.get_or_init(|| {
+                    let pair = files
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .ok_or_else(|| "FOT asset fds already consumed".to_string())?;
+                    let (mut vf, mut tf) = pair;
+                    FotAssets::load_from_files(&mut vf, tf.as_mut()).map_err(|e| e.to_string())
+                });
                 match res {
                     Ok((a, mid)) => Ok((Arc::clone(a), *mid)),
                     Err(e) => Err(CodecError::Decompress(e.clone())),

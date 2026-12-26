@@ -2,9 +2,11 @@ package com.shardstow.app;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
 import android.provider.DocumentsContract;
 import android.util.Log;
@@ -25,12 +27,16 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public final class MainActivity extends Activity {
     private static final int REQ_OPEN_TREE = 1001;
+    private static final String PREFS_NAME = "shardstow_prefs";
+    private static final String KEY_SAF_TREE_URI = "saf_tree_uri";
     private static final String[] VAULT_FILES = {
             "catalog.redb",
             "vault.nlib",
@@ -38,7 +44,9 @@ public final class MainActivity extends Activity {
             "media.pack",
             "model.bin",
             "vocab_bytes.bin",
-            "model_manifest.json"
+            "model_manifest.json",
+            "cl100k_base.vocab",
+            "cl100k_base.table"
     };
 
     static long sVaultHandle = 0;
@@ -130,16 +138,22 @@ public final class MainActivity extends Activity {
 
         setContentView(root);
 
-        // Reopen existing vault folder if already imported/extracted
-        File localVault = new File(getFilesDir(), "vault");
-        if (new File(localVault, "catalog.redb").isFile()) {
-            openVaultDir(localVault);
+        // Reopen persisted SAF USB folder zero-copy, else fall back to extracted bundled demo.
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        String savedUri = prefs.getString(KEY_SAF_TREE_URI, null);
+        if (savedUri != null) {
+            openTreeVaultZeroCopy(Uri.parse(savedUri));
+        } else {
+            File localVault = new File(getFilesDir(), "vault");
+            if (new File(localVault, "catalog.redb").isFile()) {
+                openVaultDir(localVault);
+            }
         }
     }
 
     private void pickVaultFolder() {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
-        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         startActivityForResult(intent, REQ_OPEN_TREE);
     }
 
@@ -147,21 +161,32 @@ public final class MainActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQ_OPEN_TREE && resultCode == RESULT_OK && data != null && data.getData() != null) {
-            importTreeVault(data.getData());
+            Uri treeUri = data.getData();
+            try {
+                getContentResolver().takePersistableUriPermission(
+                        treeUri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                );
+                getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                        .edit()
+                        .putString(KEY_SAF_TREE_URI, treeUri.toString())
+                        .apply();
+            } catch (SecurityException ignored) {
+                // Provider may grant transient session access only; proceed without persisting.
+            }
+            openTreeVaultZeroCopy(treeUri);
         }
     }
 
-    private void importTreeVault(Uri treeUri) {
-        statusView.setText(getString(R.string.status_importing));
+    private void openTreeVaultZeroCopy(Uri treeUri) {
+        statusView.setText(getString(R.string.status_opening_saf));
         io.execute(() -> {
+            long t0 = SystemClock.elapsedRealtime();
+            Map<String, Integer> fds = new HashMap<>();
+            boolean handedToNative = false;
             try {
-                File destDir = new File(getFilesDir(), "vault");
-                if (!destDir.exists()) {
-                    destDir.mkdirs();
-                }
                 String treeDocId = DocumentsContract.getTreeDocumentId(treeUri);
                 Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, treeDocId);
-                int copied = 0;
                 try (Cursor c = getContentResolver().query(
                         childrenUri,
                         new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME},
@@ -170,25 +195,47 @@ public final class MainActivity extends Activity {
                         while (c.moveToNext()) {
                             String docId = c.getString(0);
                             String name = c.getString(1);
-                            if (isVaultFile(name)) {
+                            if (isVaultFile(name) && !fds.containsKey(name)) {
                                 Uri fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
-                                try (InputStream in = getContentResolver().openInputStream(fileUri);
-                                     FileOutputStream out = new FileOutputStream(new File(destDir, name))) {
-                                    if (in != null) {
-                                        copyStream(in, out);
-                                        copied++;
-                                    }
+                                ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(fileUri, "r");
+                                if (pfd != null) {
+                                    fds.put(name, pfd.detachFd());
                                 }
                             }
                         }
                     }
                 }
-                if (copied == 0 || !new File(destDir, "catalog.redb").isFile()) {
+                if (!fds.containsKey("catalog.redb") || !fds.containsKey("vault.nlib")) {
                     throw new IOException(getString(R.string.err_vault_files_missing));
                 }
-                Log.i("shardstow", "Imported " + copied + " vault file(s) from SAF tree");
-                runOnUiThread(() -> openVaultDir(destDir));
+                if (sVaultHandle != 0) {
+                    NativeBridge.nativeClose(sVaultHandle);
+                    sVaultHandle = 0;
+                }
+                handedToNative = true;
+                long handle = NativeBridge.nativeOpenVaultFds(
+                        takeFd(fds, "catalog.redb"),
+                        takeFd(fds, "vault.nlib"),
+                        takeFd(fds, "zstd.dict"),
+                        takeFd(fds, "media.pack"),
+                        takeFd(fds, "model.bin"),
+                        takeFd(fds, "vocab_bytes.bin"),
+                        takeFd(fds, "model_manifest.json"),
+                        takeFd(fds, "cl100k_base.vocab"),
+                        takeFd(fds, "cl100k_base.table")
+                );
+                if (handle == 0) {
+                    throw new IOException(NativeBridge.nativeLastError());
+                }
+                sVaultHandle = handle;
+                String infoStr = NativeBridge.nativeInfoJson(handle);
+                long openMs = SystemClock.elapsedRealtime() - t0;
+                Log.i("shardstow", "Opened SAF vault zero-copy via detached fds in " + openMs + " ms: " + infoStr);
+                showLoadedVault(infoStr, openMs);
             } catch (Exception e) {
+                if (!handedToNative) {
+                    closeAllFds(fds);
+                }
                 runOnUiThread(() -> {
                     String msg = getString(R.string.err_import_failed, e.getMessage());
                     statusView.setText(msg);
@@ -196,6 +243,23 @@ public final class MainActivity extends Activity {
                 });
             }
         });
+    }
+
+    private static int takeFd(Map<String, Integer> fds, String name) {
+        Integer v = fds.remove(name);
+        return v == null ? -1 : v;
+    }
+
+    private static void closeAllFds(Map<String, Integer> fds) {
+        for (Integer fd : fds.values()) {
+            if (fd != null && fd >= 0) {
+                try {
+                    ParcelFileDescriptor.adoptFd(fd).close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
+        fds.clear();
     }
 
     private void loadDemoVault() {
@@ -250,24 +314,28 @@ public final class MainActivity extends Activity {
             String infoStr = NativeBridge.nativeInfoJson(handle);
             long openMs = SystemClock.elapsedRealtime() - t0;
             Log.i("shardstow", "Vault opened in " + openMs + " ms: " + infoStr);
-            runOnUiThread(() -> {
-                try {
-                    JSONObject info = new JSONObject(infoStr);
-                    int count = info.optInt("book_count", 0);
-                    JSONArray codecsArr = info.optJSONArray("codecs");
-                    StringBuilder cs = new StringBuilder();
-                    if (codecsArr != null) {
-                        for (int i = 0; i < codecsArr.length(); i++) {
-                            if (i > 0) cs.append(", ");
-                            cs.append(codecsArr.optString(i));
-                        }
+            showLoadedVault(infoStr, openMs);
+        });
+    }
+
+    private void showLoadedVault(String infoStr, long openMs) {
+        runOnUiThread(() -> {
+            try {
+                JSONObject info = new JSONObject(infoStr);
+                int count = info.optInt("book_count", 0);
+                JSONArray codecsArr = info.optJSONArray("codecs");
+                StringBuilder cs = new StringBuilder();
+                if (codecsArr != null) {
+                    for (int i = 0; i < codecsArr.length(); i++) {
+                        if (i > 0) cs.append(", ");
+                        cs.append(codecsArr.optString(i));
                     }
-                    statusView.setText(getString(R.string.status_vault_loaded, count, cs.toString(), openMs));
-                } catch (Exception e) {
-                    statusView.setText(infoStr);
                 }
-                runSearch("");
-            });
+                statusView.setText(getString(R.string.status_vault_loaded, count, cs.toString(), openMs));
+            } catch (Exception e) {
+                statusView.setText(infoStr);
+            }
+            runSearch("");
         });
     }
 

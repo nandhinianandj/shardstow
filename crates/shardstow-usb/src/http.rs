@@ -9,13 +9,13 @@ use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use futures_util::StreamExt;
+use bytes::Bytes;
 use shardstow_core::{
-    export_book, BookRecord, Catalog, ChapterCache, ChapterKey, CodecRegistry, ExportFormat,
-    MediaPack, VaultReader, VerifiedChapterStream,
+    export_book_parallel_path, BookRecord, Catalog, ChapterCache, ChapterKey, CodecRegistry,
+    ExportFormat, MediaPack, VaultReader, VerifiedChapterStream,
 };
 use serde::Deserialize;
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex};
 
 use crate::i18n::{t, t_count};
 
@@ -110,30 +110,71 @@ async fn chapter_stream_handler(
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
 
-    let file = match File::open(state.vault_path.as_ref()) {
-        Ok(f) => f,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    let mut vault = VaultReader::new(file);
-    let (hdr, payload) = match vault.read_frame(ch.vault_offset, ch.frame_len) {
-        Ok(pair) => pair,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
+    let vault_path = state.vault_path.clone();
+    let registry = state.registry.clone();
+    let cache = state.cache.clone();
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
 
-    let codec = match state.registry.get(hdr.codec_id) {
-        Ok(c) => c,
-        Err(e) => return (StatusCode::NOT_IMPLEMENTED, e.to_string()).into_response(),
-    };
+    // Run vault I/O and blocking neural decode off Tokio async worker threads.
+    tokio::task::spawn_blocking(move || {
+        let file = match File::open(vault_path.as_ref()) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
+                return;
+            }
+        };
+        let mut vault = VaultReader::new(file);
+        let (hdr, payload) = match vault.read_frame(ch.vault_offset, ch.frame_len) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = tx.blocking_send(Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    e.to_string(),
+                )));
+                return;
+            }
+        };
+        let codec = match registry.get(hdr.codec_id) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = tx.blocking_send(Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    e.to_string(),
+                )));
+                return;
+            }
+        };
+        let mut verified = Box::pin(VerifiedChapterStream::from_codec(
+            codec.as_ref(),
+            hdr,
+            payload,
+            Some((cache, key)),
+        ));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        loop {
+            match futures_util::Stream::poll_next(verified.as_mut(), &mut cx) {
+                std::task::Poll::Ready(Some(Ok(chunk))) => {
+                    if tx.blocking_send(Ok(chunk)).is_err() {
+                        break;
+                    }
+                }
+                std::task::Poll::Ready(Some(Err(e))) => {
+                    let _ = tx.blocking_send(Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        e.to_string(),
+                    )));
+                    break;
+                }
+                std::task::Poll::Ready(None) => break,
+                std::task::Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    });
 
-    // Stream tokens live via Body::from_stream(); CRC32 tee-streamer verifies at EOF before cache promotion.
-    let verified = VerifiedChapterStream::from_codec(
-        codec.as_ref(),
-        hdr,
-        payload,
-        Some((state.cache.clone(), key)),
-    );
-    let body_stream = verified.map(|item| {
-        item.map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
+    let body_stream = futures_util::stream::unfold(rx, |mut r| async move {
+        r.recv().await.map(|item| (item, r))
     });
 
     Response::builder()
@@ -156,55 +197,53 @@ async fn export_handler(
     };
 
     let _guard = state.export_lock.lock().await;
-    let file = match File::open(state.vault_path.as_ref()) {
-        Ok(f) => f,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    let mut vault = VaultReader::new(file);
+    let catalog = state.catalog.clone();
+    let vault_path = state.vault_path.clone();
+    let media_path = state.media_path.clone();
+    let registry = state.registry.clone();
+    let export_dir = state.export_dir.clone();
 
-    let export_path = match state.media_path.as_deref() {
-        Some(mp) => match File::open(mp).ok().and_then(|f| MediaPack::open(f).ok()) {
-            Some(mut pack) => {
-                export_book(
-                    &state.catalog,
-                    &mut vault,
-                    &state.registry,
+    let export_res = tokio::task::spawn_blocking(move || {
+        match media_path.as_deref() {
+            Some(mp) => match File::open(mp).ok().and_then(|f| MediaPack::open(f).ok()) {
+                Some(mut pack) => export_book_parallel_path(
+                    &catalog,
+                    &vault_path,
+                    &registry,
                     Some(&mut pack),
                     book_id,
                     format,
-                    &state.export_dir,
-                )
-                .await
-            }
-            None => {
-                export_book::<_, Cursor<&'static [u8]>>(
-                    &state.catalog,
-                    &mut vault,
-                    &state.registry,
+                    &export_dir,
+                    4,
+                ),
+                None => export_book_parallel_path::<Cursor<&'static [u8]>>(
+                    &catalog,
+                    &vault_path,
+                    &registry,
                     None,
                     book_id,
                     format,
-                    &state.export_dir,
-                )
-                .await
-            }
-        },
-        None => {
-            export_book::<_, Cursor<&'static [u8]>>(
-                &state.catalog,
-                &mut vault,
-                &state.registry,
+                    &export_dir,
+                    4,
+                ),
+            },
+            None => export_book_parallel_path::<Cursor<&'static [u8]>>(
+                &catalog,
+                &vault_path,
+                &registry,
                 None,
                 book_id,
                 format,
-                &state.export_dir,
-            )
-            .await
+                &export_dir,
+                4,
+            ),
         }
-    };
+    })
+    .await;
 
-    let path = match export_path {
-        Ok(p) => p,
+    let path = match export_res {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
 

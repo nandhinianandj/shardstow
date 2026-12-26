@@ -20,6 +20,7 @@ public final class ReaderActivity extends Activity {
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private TextView bodyView;
     private float textSizeSp = 17f;
+    private volatile boolean cancelled = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -77,15 +78,62 @@ public final class ReaderActivity extends Activity {
 
         long handle = MainActivity.sVaultHandle;
         io.execute(() -> {
-            long t0 = SystemClock.elapsedRealtime();
-            String text = handle == 0 ? null : NativeBridge.nativeReadChapter(handle, bookId, chapterIndex);
-            long decMs = SystemClock.elapsedRealtime() - t0;
-            String err = text == null ? NativeBridge.nativeLastError() : null;
-            Log.i("shardstow", "readChapter book=" + bookId + " ch=" + chapterIndex + " len=" + (text == null ? -1 : text.length()) + " in " + decMs + " ms");
+            if (handle == 0) {
+                runOnUiThread(() -> bodyView.setText(getString(R.string.err_read_failed, getString(R.string.status_no_vault))));
+                return;
+            }
+            final long t0 = SystemClock.elapsedRealtime();
+            final long[] ttfb = {-1L};
+            final int[] totalChars = {0};
+            final boolean[] sawChunk = {false};
+            final String[] streamErr = {null};
+
+            boolean ok = NativeBridge.nativeReadChapterStream(handle, bookId, chapterIndex, new NativeBridge.ChunkCallback() {
+                @Override
+                public boolean onChunk(String text) {
+                    if (cancelled || isFinishing() || isDestroyed()) {
+                        return false;
+                    }
+                    long now = SystemClock.elapsedRealtime();
+                    final boolean first = !sawChunk[0];
+                    if (first) {
+                        sawChunk[0] = true;
+                        ttfb[0] = now - t0;
+                    }
+                    totalChars[0] += text.length();
+                    final int charsSoFar = totalChars[0];
+                    final long ttfbMs = ttfb[0];
+                    runOnUiThread(() -> {
+                        if (cancelled) return;
+                        if (first) {
+                            bodyView.setText(text);
+                        } else {
+                            bodyView.append(text);
+                        }
+                        metaView.setText(getString(R.string.status_chapter_streaming, charsSoFar, ttfbMs));
+                    });
+                    return true;
+                }
+
+                @Override
+                public void onError(String message) {
+                    streamErr[0] = message;
+                }
+            });
+
+            long totalMs = SystemClock.elapsedRealtime() - t0;
+            String err = ok ? null : (streamErr[0] != null ? streamErr[0] : NativeBridge.nativeLastError());
+            Log.i("shardstow", "streamChapter book=" + bookId + " ch=" + chapterIndex + " chars=" + totalChars[0] + " ttfb=" + ttfb[0] + "ms total=" + totalMs + "ms ok=" + ok);
+            if (cancelled) {
+                return;
+            }
             runOnUiThread(() -> {
-                if (text != null) {
-                    metaView.setText(getString(R.string.status_chapter_timed, text.length(), decMs));
-                    bodyView.setText(text);
+                if (ok) {
+                    if (!sawChunk[0]) {
+                        bodyView.setText("");
+                    }
+                    long firstMs = ttfb[0] >= 0 ? ttfb[0] : totalMs;
+                    metaView.setText(getString(R.string.status_chapter_timed, totalChars[0], firstMs, totalMs));
                 } else {
                     bodyView.setText(getString(R.string.err_read_failed, err == null ? "" : err));
                 }
@@ -99,6 +147,7 @@ public final class ReaderActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        cancelled = true;
         super.onDestroy();
         io.shutdown();
     }

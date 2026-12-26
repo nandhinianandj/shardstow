@@ -24,7 +24,7 @@
 
 ## 2. Codec, Determinism & Build Constraints
 - **No online/test-time training in readers:** `tufazip`/`tunazip` are benchmark references only; readers must never backpropagate or mutate weights.
-- **Swappable codec targets (D2):** Feature-gate codecs (`codec-zstd-dict` default, `codec-fot`, `codec-ilogs`, `codec-nacrith`). A vault is only decodable when the matching pinned manifest/weights are present.
+- **Swappable codec targets (D2):** Feature-gate codecs (`zstd-dict` default, `codec-fot`, `codec-ilogs`). `codec_id = 4` (`nacrith`) remains reserved on the wire. A vault is only decodable when the matching pinned manifest/weights are present.
 - **Cross-ISA determinism (D3):** Neural decoders must use integer-only weights/activations/KV and fixed-point CDF/math across target ISAs (no float-drift-prone paths in production decode).
 - **Profiles (D6):** `usb-maxcomp` is decompression + export only (no librarian/chat endpoint). `server-dual` may optionally expose dual-use librarian features on desktop/server builds.
 - **Language scope (D4):** English prose is the v1 optimization target; keep tokenizer/manifest hooks extensible for future multilingual/Tamil profiles.

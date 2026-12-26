@@ -10,7 +10,7 @@ use crate::codec::CodecRegistry;
 use crate::error::CoreError;
 use crate::media::MediaPack;
 use crate::stream::{collect_verified_bytes, VerifiedChapterStream};
-use crate::vault::VaultReader;
+use crate::vault::{SharedVaultReader, VaultReader};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportFormat {
@@ -75,12 +75,28 @@ where
 
 /// Parallel single-book checkout exporter for filesystem vaults (zero `mmap`, `std::thread::scope`).
 ///
-/// Opens one independent `Seek + Read` handle per worker thread (up to `max_threads`, capped at 4
-/// for mobile thermal/memory sanity), decodes & CRC32-verifies chapters concurrently, and commits
-/// the standalone `.md` or `.epub` atomically in chapter order.
+/// Opens one shared `SharedVaultReader` (`pread` on Unix/Android), decodes & CRC32-verifies
+/// chapters concurrently (up to `max_threads`), and commits the standalone `.md` or `.epub`
+/// atomically in chapter order.
 pub fn export_book_parallel_path<M: Read + Seek>(
     catalog: &Catalog,
     vault_path: &Path,
+    registry: &CodecRegistry,
+    media: Option<&mut MediaPack<M>>,
+    book_id: u64,
+    format: ExportFormat,
+    out_dir: &Path,
+    max_threads: usize,
+) -> Result<PathBuf, CoreError> {
+    let vault = SharedVaultReader::open_path(vault_path)?;
+    export_book_parallel_shared(catalog, &vault, registry, media, book_id, format, out_dir, max_threads)
+}
+
+/// Parallel single-book checkout exporter over a shared `SharedVaultReader` (works with
+/// zero-copy Android SAF detached fds — zero `File::open`, zero `mmap`).
+pub fn export_book_parallel_shared<M: Read + Seek>(
+    catalog: &Catalog,
+    vault: &SharedVaultReader,
     registry: &CodecRegistry,
     mut media: Option<&mut MediaPack<M>>,
     book_id: u64,
@@ -108,23 +124,13 @@ pub fn export_book_parallel_path<M: Read + Seek>(
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
-                let mut vault = match File::open(vault_path).map(VaultReader::new) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if let Some(slot) = results.get(idx) {
-                            *slot.lock().unwrap() = Some(Err(CoreError::Io(e)));
-                        }
-                        return;
-                    }
-                };
                 loop {
                     let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if idx >= chapters.len() {
                         break;
                     }
                     let ch = &chapters[idx];
-                    let res = decode_chapter_sync(&mut vault, registry, ch);
+                    let res = decode_chapter_shared_sync(vault, registry, ch);
                     *results[idx].lock().unwrap() = Some(res);
                 }
             });
@@ -157,8 +163,8 @@ pub fn export_book_parallel_path<M: Read + Seek>(
     Ok(final_path)
 }
 
-fn decode_chapter_sync<R: Read + Seek>(
-    vault: &mut VaultReader<R>,
+fn decode_chapter_shared_sync(
+    vault: &SharedVaultReader,
     registry: &CodecRegistry,
     ch: &ChapterRecord,
 ) -> Result<String, CoreError> {

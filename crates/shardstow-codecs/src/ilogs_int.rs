@@ -4,14 +4,19 @@
 //! Uses `dot_i8` (AVX2 on `x86_64`, NEON on `aarch64`, scalar fallback) and contiguous
 //! head-major INT8 KV caches (Decision D3, Spec v1.0 Section 5).
 
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bytes::Bytes;
 use futures_util::stream;
 use shardstow_core::{manifest_id_from_bytes, BoxStream, CodecError, CodecId, ColdCodec};
 
-use crate::int_coder::{dot_i8, IntNgramSkip, OwnedIntArithDecoder, CDF_TOTAL};
+use crate::int_coder::{
+    dot_i8, dot_i8_batch_i32, linear_i16_requant, linear_i8_requant, IntNgramSkip,
+    OwnedIntArithDecoder, CDF_TOTAL,
+};
 
 const STREAM_CHUNK_TOKENS: usize = 32;
 
@@ -41,8 +46,6 @@ pub struct PlmConfig {
 }
 
 struct QuantLinear {
-    out_d: usize,
-    in_d: usize,
     w: Vec<i8>,
     m: Vec<i64>,
     sh: Vec<u8>,
@@ -147,13 +150,7 @@ impl<'a> Cursor<'a> {
         let w = self.take_i8(out_d * in_d)?;
         let m = self.take_i64(out_d)?;
         let sh = self.take_u8(out_d)?;
-        Ok(QuantLinear {
-            out_d,
-            in_d,
-            w,
-            m,
-            sh,
-        })
+        Ok(QuantLinear { w, m, sh })
     }
 }
 
@@ -366,26 +363,12 @@ fn int_rms_norm_i16(x: &[i16], gamma: &[i32], eps_int: u64, out_shift: u32, out:
 
 #[inline]
 fn int_linear(x: &[i8], lin: &QuantLinear, out: &mut [i8]) {
-    for row in 0..lin.out_d {
-        let w_row = &lin.w[row * lin.in_d..(row + 1) * lin.in_d];
-        let acc = dot_i8(x, w_row) as i64;
-        let sh = lin.sh[row];
-        let rnd = if sh > 0 { 1i64 << (sh - 1) } else { 0 };
-        let val = (acc.wrapping_mul(lin.m[row]).wrapping_add(rnd)) >> sh;
-        out[row] = clamp_i8_i64(val);
-    }
+    linear_i8_requant(x, &lin.w, &lin.m, &lin.sh, out);
 }
 
 #[inline]
 fn int_linear_i16(x: &[i8], lin: &QuantLinear, out: &mut [i16]) {
-    for row in 0..lin.out_d {
-        let w_row = &lin.w[row * lin.in_d..(row + 1) * lin.in_d];
-        let acc = dot_i8(x, w_row) as i64;
-        let sh = lin.sh[row];
-        let rnd = if sh > 0 { 1i64 << (sh - 1) } else { 0 };
-        let val = (acc.wrapping_mul(lin.m[row]).wrapping_add(rnd)) >> sh;
-        out[row] = clamp_i16_i64(val);
-    }
+    linear_i16_requant(x, &lin.w, &lin.m, &lin.sh, out);
 }
 
 #[inline]
@@ -431,7 +414,8 @@ struct KvState {
     scores: Vec<i64>,
     acc_v: Vec<i64>,
     logits: Vec<i32>,
-    extra: Vec<u32>,
+    di_buf: Vec<u8>,
+    skip_buf: Vec<(u32, u32)>,
 }
 
 impl KvState {
@@ -462,7 +446,8 @@ impl KvState {
             scores: vec![0; cfg.max_seq_len],
             acc_v: vec![0; cfg.head_dim],
             logits: vec![0; cfg.vocab_size],
-            extra: vec![0; cfg.vocab_size],
+            di_buf: vec![0; cfg.vocab_size],
+            skip_buf: Vec::with_capacity(64),
         }
     }
 
@@ -602,27 +587,161 @@ impl KvState {
             } else {
                 int_rms_norm(&self.x, &model.final_gamma, cfg.eps_int, cfg.norm_shift, &mut self.xn);
             }
-            for v in 0..cfg.vocab_size {
-                let row = &model.head_w[v * cfg.d_model..(v + 1) * cfg.d_model];
-                self.logits[v] = dot_i8(&self.xn, row);
-            }
+            dot_i8_batch_i32(&self.xn, &model.head_w, &mut self.logits);
         }
     }
 }
 
-fn decode_symbol_from_extra(dec: &mut OwnedIntArithDecoder, extra: &[u32]) -> usize {
+/// Sparse O(k) (`k <= 64`) bit-exact CDF-24 decode for n-gram skipped tokens.
+/// Avoids zeroing, normalizing, or scanning the full `vocab_size` array.
+fn decode_ngram_skip_sparse(
+    dec: &mut OwnedIntArithDecoder,
+    entries: &[(u32, u32)],
+    total_obs: u64,
+    best_tok: u32,
+    rem: u64,
+    vocab_size: usize,
+    skip_buf: &mut Vec<(u32, u32)>,
+) -> usize {
+    skip_buf.clear();
+    let mut used = 0u64;
+    for &(tok, cnt) in entries {
+        let add = ((cnt as u64) * rem) / total_obs;
+        used += add;
+        skip_buf.push((tok, add as u32));
+    }
+    let bonus = (rem - used) as u32;
+    if let Some(slot) = skip_buf.iter_mut().find(|(t, _)| *t == best_tok) {
+        slot.1 = slot.1.wrapping_add(bonus);
+    } else if bonus > 0 {
+        skip_buf.push((best_tok, bonus));
+    }
+    skip_buf.sort_unstable_by_key(|&(t, _)| t);
+    // Coalesce any duplicate token entries so gap arithmetic stays exact.
+    let mut write = 0usize;
+    for read in 0..skip_buf.len() {
+        if write > 0 && skip_buf[write - 1].0 == skip_buf[read].0 {
+            skip_buf[write - 1].1 = skip_buf[write - 1].1.wrapping_add(skip_buf[read].1);
+        } else {
+            skip_buf[write] = skip_buf[read];
+            write += 1;
+        }
+    }
+    skip_buf.truncate(write);
+
     let target = dec.target(CDF_TOTAL);
     let mut cum = 0u32;
-    for (sym, &ex) in extra.iter().enumerate() {
-        let width = 1u32 + ex;
+    let mut prev = 0u32;
+    for &(tok, add) in skip_buf.iter() {
+        let gap = tok - prev;
+        if target < cum + gap {
+            dec.consume(target, target + 1, CDF_TOTAL);
+            return (prev + (target - cum)) as usize;
+        }
+        cum += gap;
+        let width = 1u32 + add;
         if target < cum + width {
             dec.consume(cum, cum + width, CDF_TOTAL);
-            return sym;
+            return tok as usize;
         }
         cum += width;
+        prev = tok + 1;
     }
-    let last = extra.len() - 1;
-    let width = 1u32 + extra[last];
+    let sym = (prev + (target - cum)).min((vocab_size - 1) as u32);
+    let lo = cum + (sym - prev);
+    dec.consume(lo, lo + 1, CDF_TOTAL);
+    sym as usize
+}
+
+/// Bit-exact neural CDF-24 decode using a 256-bin distance histogram (`<= 256` integer divisions
+/// instead of `V`), L1-resident `di_buf: Vec<u8>`, and bidirectional early-exit search (`<= V/2`).
+fn decode_neural_cdf_fast(
+    dec: &mut OwnedIntArithDecoder,
+    logits: &[i32],
+    cdf_exp_lut: &[u32; 256],
+    logit_shift: u32,
+    rem: u64,
+    di_buf: &mut [u8],
+) -> usize {
+    let vocab_size = logits.len();
+    let mut max_l = i32::MIN;
+    let mut best_idx = 0usize;
+    for (i, &l) in logits.iter().enumerate() {
+        if l > max_l {
+            max_l = l;
+            best_idx = i;
+        }
+    }
+    let rnd = if logit_shift > 0 {
+        1i64 << (logit_shift - 1)
+    } else {
+        0
+    };
+    let mut hist = [0u32; 256];
+    let max64 = max_l as i64;
+    for v in 0..vocab_size {
+        let mut d = max64 - (logits[v] as i64);
+        if logit_shift > 0 {
+            d = (d + rnd) >> logit_shift;
+        }
+        let di = d.clamp(0, 255) as usize;
+        di_buf[v] = di as u8;
+        hist[di] += 1;
+    }
+    let mut sum_w = 0u128;
+    for di in 0..256 {
+        let c = hist[di];
+        if c != 0 {
+            sum_w += (c as u128) * (cdf_exp_lut[di] as u128);
+        }
+    }
+    let rem128 = rem as u128;
+    let mut div_lut = [0u32; 256];
+    let mut used = 0u128;
+    for di in 0..256 {
+        let c = hist[di];
+        if c != 0 {
+            let add = ((cdf_exp_lut[di] as u128) * rem128) / sum_w;
+            div_lut[di] = add as u32;
+            used += (c as u128) * add;
+        }
+    }
+    let best_bonus = (rem - (used as u64)) as u32;
+
+    let target = dec.target(CDF_TOTAL);
+    if target < CDF_TOTAL / 2 {
+        let mut cum = 0u32;
+        for v in 0..vocab_size {
+            let mut width = 1u32 + div_lut[di_buf[v] as usize];
+            if v == best_idx {
+                width += best_bonus;
+            }
+            if target < cum + width {
+                dec.consume(cum, cum + width, CDF_TOTAL);
+                return v;
+            }
+            cum += width;
+        }
+    } else {
+        let mut hi = CDF_TOTAL;
+        for v in (0..vocab_size).rev() {
+            let mut width = 1u32 + div_lut[di_buf[v] as usize];
+            if v == best_idx {
+                width += best_bonus;
+            }
+            let lo = hi - width;
+            if target >= lo {
+                dec.consume(lo, hi, CDF_TOTAL);
+                return v;
+            }
+            hi = lo;
+        }
+    }
+    let last = vocab_size - 1;
+    let mut width = 1u32 + div_lut[di_buf[last] as usize];
+    if last == best_idx {
+        width += best_bonus;
+    }
     dec.consume(CDF_TOTAL - width, CDF_TOTAL, CDF_TOTAL);
     last
 }
@@ -672,52 +791,28 @@ impl PlmDecoderState {
         while self.idx < end {
             let pos = self.idx % cfg.max_seq_len;
             let sym = if let Some((entries, total_obs, best_tok)) = self.ngram.query_table(&self.history) {
-                self.kv.extra.fill(0);
-                let mut used = 0u64;
-                for &(tok, cnt) in entries {
-                    let add = ((cnt as u64) * rem) / total_obs;
-                    self.kv.extra[tok as usize] += add as u32;
-                    used += add;
-                }
-                self.kv.extra[best_tok as usize] += (rem - used) as u32;
-                let s = decode_symbol_from_extra(&mut self.dec, &self.kv.extra);
+                let s = decode_ngram_skip_sparse(
+                    &mut self.dec,
+                    entries,
+                    total_obs,
+                    best_tok,
+                    rem,
+                    cfg.vocab_size,
+                    &mut self.kv.skip_buf,
+                );
                 self.kv.step(&self.model, self.prev_tok, pos, false);
                 self.skipped += 1;
                 s
             } else {
                 self.kv.step(&self.model, self.prev_tok, pos, true);
-                let mut max_l = i32::MIN;
-                let mut best_idx = 0usize;
-                for (i, &l) in self.kv.logits.iter().enumerate() {
-                    if l > max_l {
-                        max_l = l;
-                        best_idx = i;
-                    }
-                }
-                let rnd = if cfg.logit_shift > 0 {
-                    1i64 << (cfg.logit_shift - 1)
-                } else {
-                    0
-                };
-                let mut sum_w = 0u64;
-                for v in 0..cfg.vocab_size {
-                    let mut d = (max_l as i64) - (self.kv.logits[v] as i64);
-                    if cfg.logit_shift > 0 {
-                        d = (d + rnd) >> cfg.logit_shift;
-                    }
-                    let di = d.clamp(0, 255) as usize;
-                    let w = self.model.cdf_exp_lut[di];
-                    self.kv.extra[v] = w;
-                    sum_w += w as u64;
-                }
-                let mut used = 0u64;
-                for v in 0..cfg.vocab_size {
-                    let add = ((self.kv.extra[v] as u64) * rem) / sum_w;
-                    self.kv.extra[v] = add as u32;
-                    used += add;
-                }
-                self.kv.extra[best_idx] += (rem - used) as u32;
-                decode_symbol_from_extra(&mut self.dec, &self.kv.extra)
+                decode_neural_cdf_fast(
+                    &mut self.dec,
+                    &self.kv.logits,
+                    &self.model.cdf_exp_lut,
+                    cfg.logit_shift,
+                    rem,
+                    &mut self.kv.di_buf,
+                )
             };
 
             out.extend_from_slice(&self.model.vocab_bytes[sym]);
@@ -736,6 +831,10 @@ enum ModelSource {
     Loaded(Arc<PlmModel>, u64),
     Lazy {
         dir: PathBuf,
+        cell: Arc<OnceLock<Result<(Arc<PlmModel>, u64), String>>>,
+    },
+    LazyFiles {
+        files: Arc<Mutex<Option<(File, File, File)>>>,
         cell: Arc<OnceLock<Result<(Arc<PlmModel>, u64), String>>>,
     },
 }
@@ -776,6 +875,17 @@ impl IlogsIntCodec {
         }
     }
 
+    /// Lazy-load `model.bin`, `vocab_bytes.bin`, and `model_manifest.json` directly from open
+    /// `File` / Android SAF detached fds (zero copy into app storage).
+    pub fn lazy_from_files(model_file: File, vocab_file: File, manifest_file: File) -> Self {
+        Self {
+            source: ModelSource::LazyFiles {
+                files: Arc::new(Mutex::new(Some((model_file, vocab_file, manifest_file)))),
+                cell: Arc::new(OnceLock::new()),
+            },
+        }
+    }
+
     fn resolve_model(&self) -> Result<(Arc<PlmModel>, u64), CodecError> {
         match &self.source {
             ModelSource::Unloaded => Err(CodecError::NotImplemented(
@@ -788,6 +898,35 @@ impl IlogsIntCodec {
                     let manifest_raw = std::fs::read(dir.join("model_manifest.json"))
                         .map_err(|e| format!("failed to read model_manifest.json: {e}"))?;
                     let mid = manifest_id_from_bytes(&manifest_raw);
+                    Ok((Arc::new(model), mid))
+                });
+                match res {
+                    Ok((m, id)) => Ok((Arc::clone(m), *id)),
+                    Err(e) => Err(CodecError::Decompress(e.clone())),
+                }
+            }
+            ModelSource::LazyFiles { files, cell } => {
+                let res = cell.get_or_init(|| {
+                    let (mut mf, mut vf, mut manf) = files
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .ok_or_else(|| "PLM asset fds already consumed".to_string())?;
+                    let mut model_bytes = Vec::new();
+                    mf.seek(SeekFrom::Start(0))
+                        .and_then(|_| mf.read_to_end(&mut model_bytes))
+                        .map_err(|e| format!("failed to read model.bin fd: {e}"))?;
+                    let mut vocab_bytes = Vec::new();
+                    vf.seek(SeekFrom::Start(0))
+                        .and_then(|_| vf.read_to_end(&mut vocab_bytes))
+                        .map_err(|e| format!("failed to read vocab_bytes.bin fd: {e}"))?;
+                    let mut manifest_bytes = Vec::new();
+                    manf.seek(SeekFrom::Start(0))
+                        .and_then(|_| manf.read_to_end(&mut manifest_bytes))
+                        .map_err(|e| format!("failed to read model_manifest.json fd: {e}"))?;
+                    let model = PlmModel::from_bytes(&model_bytes, &vocab_bytes)
+                        .map_err(|e| e.to_string())?;
+                    let mid = manifest_id_from_bytes(&manifest_bytes);
                     Ok((Arc::new(model), mid))
                 });
                 match res {

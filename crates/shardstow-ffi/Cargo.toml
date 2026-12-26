@@ -15,7 +15,6 @@ uniffi = ["dep:uniffi"]
 zstd-dict = ["shardstow-codecs/zstd-dict"]
 codec-fot = ["shardstow-codecs/codec-fot"]
 codec-ilogs = ["shardstow-codecs/codec-ilogs"]
-codec-nacrith = ["shardstow-codecs/codec-nacrith"]
 
 [dependencies]
 futures-util.workspace = true

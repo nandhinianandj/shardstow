@@ -1,7 +1,10 @@
 use std::collections::{BTreeSet, HashMap};
+use std::fs::File;
+use std::io;
 use std::path::Path;
+use std::sync::Mutex;
 
-use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
+use redb::{Database, ReadableTable, ReadableTableMetadata, StorageBackend, TableDefinition};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
@@ -50,6 +53,116 @@ pub struct Catalog {
     schema_v2: bool,
 }
 
+const OVERLAY_PAGE_SIZE: usize = 4096;
+
+/// Read-only `redb` `StorageBackend` backed by a single `File` / Android SAF detached fd.
+///
+/// `redb 2.x` marks `recovery_required = true` in the header page during `create_with_backend`.
+/// This backend serves reads directly via atomic `pread` (`FileExt::read_exact_at`) and absorbs
+/// header-only writes into a tiny in-memory 4 KiB page overlay — never requiring write permission,
+/// never calling `flock`, never copying `catalog.redb`, and never mutating the underlying USB file.
+#[derive(Debug)]
+struct ReadOnlyOverlayBackend {
+    file: File,
+    overlay: Mutex<HashMap<u64, [u8; OVERLAY_PAGE_SIZE]>>,
+}
+
+impl ReadOnlyOverlayBackend {
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            overlay: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn read_base_exact(&self, offset: u64, dst: &mut [u8]) -> Result<(), io::Error> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.file.read_exact_at(dst, offset)
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut f = self.file.try_clone()?;
+            f.seek(SeekFrom::Start(offset))?;
+            f.read_exact(dst)
+        }
+    }
+
+    fn read_base_page(&self, page_off: u64, file_len: u64) -> Result<[u8; OVERLAY_PAGE_SIZE], io::Error> {
+        let mut page = [0u8; OVERLAY_PAGE_SIZE];
+        if page_off < file_len {
+            let avail = ((file_len - page_off) as usize).min(OVERLAY_PAGE_SIZE);
+            self.read_base_exact(page_off, &mut page[..avail])?;
+        }
+        Ok(page)
+    }
+}
+
+impl StorageBackend for ReadOnlyOverlayBackend {
+    fn len(&self) -> Result<u64, io::Error> {
+        Ok(self.file.metadata()?.len())
+    }
+
+    fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>, io::Error> {
+        let mut out = vec![0u8; len];
+        let overlay = self.overlay.lock().unwrap();
+        if overlay.is_empty() {
+            drop(overlay);
+            self.read_base_exact(offset, &mut out)?;
+            return Ok(out);
+        }
+        let mut pos = 0usize;
+        while pos < len {
+            let cur = offset + pos as u64;
+            let page_off = (cur / OVERLAY_PAGE_SIZE as u64) * OVERLAY_PAGE_SIZE as u64;
+            let in_page = (cur - page_off) as usize;
+            let take = (OVERLAY_PAGE_SIZE - in_page).min(len - pos);
+            if let Some(page) = overlay.get(&page_off) {
+                out[pos..pos + take].copy_from_slice(&page[in_page..in_page + take]);
+            } else {
+                self.read_base_exact(cur, &mut out[pos..pos + take])?;
+            }
+            pos += take;
+        }
+        Ok(out)
+    }
+
+    fn set_len(&self, _len: u64) -> Result<(), io::Error> {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "read-only SAF catalog cannot resize",
+        ))
+    }
+
+    fn sync_data(&self, _eventual: bool) -> Result<(), io::Error> {
+        Ok(())
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), io::Error> {
+        let file_len = self.file.metadata()?.len();
+        let mut overlay = self.overlay.lock().unwrap();
+        let mut pos = 0usize;
+        while pos < data.len() {
+            let cur = offset + pos as u64;
+            let page_off = (cur / OVERLAY_PAGE_SIZE as u64) * OVERLAY_PAGE_SIZE as u64;
+            let in_page = (cur - page_off) as usize;
+            let take = (OVERLAY_PAGE_SIZE - in_page).min(data.len() - pos);
+            let page = match overlay.entry(page_off) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let loaded = self.read_base_page(page_off, file_len)?;
+                    e.insert(loaded)
+                }
+            };
+            page[in_page..in_page + take].copy_from_slice(&data[pos..pos + take]);
+            pos += take;
+        }
+        Ok(())
+    }
+}
+
 impl Catalog {
     pub fn open_or_create(path: impl AsRef<Path>) -> Result<Self, CoreError> {
         let db = Database::create(path)?;
@@ -76,6 +189,20 @@ impl Catalog {
 
     pub fn open_existing(path: impl AsRef<Path>) -> Result<Self, CoreError> {
         let db = Database::open(path)?;
+        let schema_v2 = {
+            let tx = db.begin_read()?;
+            let info = tx.open_table(META_INFO_TABLE)?;
+            info.get("schema_version")?
+                .is_some_and(|v| v.value() == SCHEMA_V2)
+        };
+        Ok(Self { db, schema_v2 })
+    }
+
+    /// Open an existing `catalog.redb` strictly read-only from a `File` / Android SAF detached fd.
+    /// Zero copying, zero write permission required, zero disk mutation.
+    pub fn open_existing_readonly_file(file: File) -> Result<Self, CoreError> {
+        let backend = ReadOnlyOverlayBackend::new(file);
+        let db = Database::builder().create_with_backend(backend)?;
         let schema_v2 = {
             let tx = db.begin_read()?;
             let info = tx.open_table(META_INFO_TABLE)?;

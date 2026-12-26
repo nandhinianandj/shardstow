@@ -345,3 +345,74 @@ async fn fifty_chapter_roundtrip_seek_and_crc_verify() {
     }
     assert_eq!(cache.len(), 50);
 }
+
+#[test]
+fn readonly_catalog_fd_and_shared_vault_pread_parallel_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let cat_path = dir.path().join("catalog_ro.redb");
+    let vault_path = dir.path().join("vault_ro.nlib");
+    let out_dir = dir.path().join("out_ro");
+
+    let catalog = Catalog::open_or_create(&cat_path).unwrap();
+    let raw = RawCodec;
+    let mut writer = VaultWriter::new(std::fs::File::create(&vault_path).unwrap());
+    let mut chapters = Vec::new();
+    for idx in 0u32..8 {
+        let body = format!("Zero-copy SAF pread chapter {idx} payload.").into_bytes();
+        let hdr = FrameHeader::new(CodecId::Raw, 0, &body).unwrap();
+        let packed = raw.pack(&body, 0).unwrap();
+        let (off, len) = writer.write_frame(&hdr, &packed).unwrap();
+        chapters.push(ChapterRecord {
+            book_id: 9,
+            chapter_index: idx,
+            title: format!("Part {idx}"),
+            vault_offset: off,
+            frame_len: len,
+            raw_len: body.len() as u32,
+            media_refs: vec![],
+        });
+    }
+    writer.flush().unwrap();
+    catalog
+        .insert_book_with_chapters(
+            &BookRecord {
+                id: 9,
+                title: "Zero Copy SAF Manual".into(),
+                author: "Tester".into(),
+                language: "en".into(),
+                tags: vec!["otg".into()],
+                chapter_count: 8,
+                media_refs: vec![],
+            },
+            &chapters,
+        )
+        .unwrap();
+    drop(catalog);
+
+    let orig_cat_bytes = std::fs::read(&cat_path).unwrap();
+    // Open strictly read-only (`File::open` has zero write permission).
+    let ro_cat = Catalog::open_existing_readonly_file(std::fs::File::open(&cat_path).unwrap()).unwrap();
+    assert_eq!(ro_cat.count_books().unwrap(), 1);
+    assert_eq!(ro_cat.search("zero copy", 10).unwrap().len(), 1);
+
+    let shared_vault = shardstow_core::SharedVaultReader::open_path(&vault_path).unwrap();
+    let registry = CodecRegistry::with_raw();
+    let md_path = shardstow_core::export_book_parallel_shared::<Cursor<&'static [u8]>>(
+        &ro_cat,
+        &shared_vault,
+        &registry,
+        None,
+        9,
+        ExportFormat::Markdown,
+        &out_dir,
+        4,
+    )
+    .unwrap();
+    let md = std::fs::read_to_string(&md_path).unwrap();
+    for idx in 0..8 {
+        assert!(md.contains(&format!("Zero-copy SAF pread chapter {idx} payload.")));
+    }
+    drop(ro_cat);
+    // Underlying catalog file on disk must remain byte-for-byte untouched.
+    assert_eq!(std::fs::read(&cat_path).unwrap(), orig_cat_bytes);
+}

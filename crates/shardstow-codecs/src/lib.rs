@@ -5,7 +5,7 @@ use shardstow_core::{manifest_id_from_bytes, CodecRegistry};
 #[cfg(feature = "zstd-dict")]
 pub mod zstd_dict;
 
-#[cfg(any(feature = "codec-ilogs", feature = "codec-nacrith"))]
+#[cfg(feature = "codec-ilogs")]
 pub mod int_coder;
 
 #[cfg(feature = "codec-fot")]
@@ -13,9 +13,6 @@ pub mod fot_zstd;
 
 #[cfg(feature = "codec-ilogs")]
 pub mod ilogs_int;
-
-#[cfg(feature = "codec-nacrith")]
-pub mod nacrith_int;
 
 /// Build a `CodecRegistry` populated with all codecs compiled into this build profile.
 pub fn build_default_registry(zstd_dictionary: Option<Vec<u8>>) -> CodecRegistry {
@@ -73,8 +70,58 @@ pub fn build_registry_with_root(
     #[cfg(not(feature = "codec-ilogs"))]
     let _ = root;
 
-    #[cfg(feature = "codec-nacrith")]
-    reg.register(Arc::new(nacrith_int::NacrithIntCodec));
+    reg
+}
+
+/// Build a `CodecRegistry` directly from open `File` / Android SAF detached fds (zero disk copies).
+pub fn build_registry_from_files(
+    zstd_dictionary: Option<Vec<u8>>,
+    plm_files: Option<(std::fs::File, std::fs::File, std::fs::File)>,
+    fot_files: Option<(std::fs::File, Option<std::fs::File>)>,
+) -> CodecRegistry {
+    let mut reg = CodecRegistry::with_raw();
+
+    #[cfg(feature = "zstd-dict")]
+    {
+        let codec = match zstd_dictionary {
+            Some(dict) => {
+                let id = manifest_id_from_bytes(&dict);
+                zstd_dict::ZstdDictCodec::with_dict(dict, id, 19)
+            }
+            None => zstd_dict::ZstdDictCodec::without_dict(19),
+        };
+        reg.register(Arc::new(codec));
+    }
+    #[cfg(not(feature = "zstd-dict"))]
+    let _ = zstd_dictionary;
+
+    #[cfg(feature = "codec-fot")]
+    {
+        #[cfg(unix)]
+        let codec = match fot_files {
+            Some((vf, tf)) => fot_zstd::FotZstdCodec::lazy_from_files(vf, tf, 19),
+            None => fot_zstd::FotZstdCodec::new_unloaded(),
+        };
+        #[cfg(not(unix))]
+        let codec = {
+            let _ = fot_files;
+            fot_zstd::FotZstdCodec::new_unloaded()
+        };
+        reg.register(Arc::new(codec));
+    }
+    #[cfg(not(feature = "codec-fot"))]
+    let _ = fot_files;
+
+    #[cfg(feature = "codec-ilogs")]
+    {
+        let codec = match plm_files {
+            Some((mf, vf, manf)) => ilogs_int::IlogsIntCodec::lazy_from_files(mf, vf, manf),
+            None => ilogs_int::IlogsIntCodec::new_unloaded(),
+        };
+        reg.register(Arc::new(codec));
+    }
+    #[cfg(not(feature = "codec-ilogs"))]
+    let _ = plm_files;
 
     reg
 }

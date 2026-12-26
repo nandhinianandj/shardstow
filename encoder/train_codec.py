@@ -262,6 +262,7 @@ def _build_plm1_tensors(
     export_cfg.attn_shift = max(4, min(14, attn_denom_pow2))
 
     # Calibrate logit_shift so the 256-entry cdf_exp_lut covers logit_span_real without tail clipping.
+    # Use full CDF_TOTAL peak (2^24) so tail weights don't inflate 256x above the CDF-24 floor (1/2^24).
     logit_scale_real = head_scale * norm_in_scale
     step_real = max(logit_span_real / 240.0, 1.0 / 16.0)
     l_shift = max(0, min(12, int(math.ceil(math.log2(max(step_real / max(logit_scale_real, 1e-8), 1.0))))))
@@ -269,7 +270,7 @@ def _build_plm1_tensors(
     real_per_step = logit_scale_real * (1 << l_shift)
     cdf_exp_lut = np.maximum(
         1,
-        np.rint(np.exp(-np.arange(256, dtype=np.float64) * real_per_step) * 65536.0),
+        np.rint(np.exp(-np.arange(256, dtype=np.float64) * real_per_step) * float(CDF_TOTAL)),
     ).astype(np.uint32)
 
     def _q_gamma(param: torch.Tensor) -> np.ndarray:
@@ -321,9 +322,10 @@ def _eval_int8_nll(
 ) -> float:
     """Measure exact integer CDF-24 cross-entropy (nats/token) on `calib_batches`."""
     enc = PlmBatchedEncoder(export_cfg, tensors, device=device)
-    lut = tensors["cdf_exp_lut"].astype(np.float64)
+    lut = tensors["cdf_exp_lut"].astype(np.int64)
     lsh = export_cfg.logit_shift
     rnd = (1 << (lsh - 1)) if lsh > 0 else 0
+    rem = CDF_TOTAL - export_cfg.vocab_size
     total_nll = 0.0
     total_tok = 0
     for seq in calib_batches:
@@ -333,9 +335,11 @@ def _eval_int8_nll(
         il = enc.prefill_chunk_logits(in_ids)
         mx = il.max(axis=1, keepdims=True)
         dr = np.clip(((mx - il) + rnd) >> lsh, 0, 255)
-        pr = lut[dr]
-        pr = pr / pr.sum(axis=1, keepdims=True)
-        tok_p = np.maximum(pr[np.arange(len(seq)), seq], 1e-12)
+        w = lut[dr]
+        sum_w = w.sum(axis=1, keepdims=True)
+        tok_w = w[np.arange(len(seq)), seq]
+        width = 1 + (tok_w * rem) // sum_w[:, 0]
+        tok_p = np.maximum(width.astype(np.float64) / float(CDF_TOTAL), 1e-12)
         total_nll += float(-np.log(tok_p).sum())
         total_tok += len(seq)
     return total_nll / max(1, total_tok)
@@ -409,6 +413,26 @@ def export_plm1_from_torch(
             best_res_real = res_real
             best_cfg = ecfg
             best_tensors = tens
+
+    # Refine logit_shift around the analytic estimate via exact CDF-24 NLL (zero wire-format change).
+    head_fp = model.head.weight.detach().cpu().float().numpy()
+    logit_scale_real = (max(float(np.abs(head_fp).max()), 1e-6) / 127.0) * (1.0 / 32.0)
+    base_lsh = best_cfg.logit_shift
+    for cand_lsh in sorted({max(0, min(12, base_lsh + d)) for d in (-2, -1, 0, 1)}):
+        if cand_lsh == best_cfg.logit_shift:
+            continue
+        ec = PlmConfig(**best_cfg.__dict__)
+        ec.logit_shift = cand_lsh
+        tt = dict(best_tensors)
+        rps = logit_scale_real * (1 << cand_lsh)
+        tt["cdf_exp_lut"] = np.maximum(
+            1, np.rint(np.exp(-np.arange(256, dtype=np.float64) * rps) * float(CDF_TOTAL))
+        ).astype(np.uint32)
+        nll = _eval_int8_nll(ec, tt, calib_batches, dev_str)
+        if nll < best_nll:
+            best_nll = nll
+            best_cfg = ec
+            best_tensors = tt
 
     model_path = out_dir / "model.bin"
     sha = save_plm1(model_path, best_cfg, best_tensors)

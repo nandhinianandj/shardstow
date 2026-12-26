@@ -250,7 +250,8 @@ def _split_chapters(text: str, target_bytes: int) -> list[tuple[str, str]]:
             cur_bytes = 0
             cur_title = f"Section {len(chapters) + 1}"
         if not cur and is_heading:
-            cur_title = p.lstrip("# ").splitlines()[0][:80]
+            heading_lines = p.lstrip("# ").splitlines()
+            cur_title = heading_lines[0][:80] if heading_lines else f"Section {len(chapters) + 1}"
         cur.append(p)
         cur_bytes += pb
 

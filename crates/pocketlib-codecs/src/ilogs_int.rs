@@ -17,10 +17,13 @@ const STREAM_CHUNK_TOKENS: usize = 32;
 
 pub const PLM_MAGIC: [u8; 4] = *b"PLM1";
 pub const PLM_VERSION: u32 = 1;
+pub const PLM2_MAGIC: [u8; 4] = *b"PLM2";
+pub const PLM2_VERSION: u32 = 2;
 const PLM_HEADER_LEN: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct PlmConfig {
+    pub version: u32,
     pub vocab_size: usize,
     pub d_model: usize,
     pub n_layers: usize,
@@ -57,7 +60,13 @@ struct LayerWeights {
     down: QuantLinear,
 }
 
+enum EmbedWeights {
+    I8(Vec<i8>),
+    I16(Vec<i16>),
+}
+
 /// Immutable pinned integer model loaded from `model.bin` + `vocab_bytes.bin`.
+/// Supports both `PLM1` (`int8` residual) and `PLM2` (`int16` residual, zero clipping at depth).
 pub struct PlmModel {
     pub cfg: PlmConfig,
     rope_cos: Vec<i16>,
@@ -65,7 +74,7 @@ pub struct PlmModel {
     attn_exp_lut: [u32; 256],
     cdf_exp_lut: [u32; 256],
     silu_lut: [i8; 256],
-    embed_w: Vec<i8>,
+    embed_w: EmbedWeights,
     final_gamma: Vec<i32>,
     head_w: Vec<i8>,
     layers: Vec<LayerWeights>,
@@ -150,20 +159,27 @@ impl<'a> Cursor<'a> {
 
 impl PlmModel {
     pub fn from_bytes(model_bytes: &[u8], vocab_raw: &[u8]) -> Result<Self, CodecError> {
-        if model_bytes.len() < PLM_HEADER_LEN || model_bytes[0..4] != PLM_MAGIC {
-            return Err(CodecError::InvalidPayload("bad PLM1 magic or header".into()));
+        if model_bytes.len() < PLM_HEADER_LEN {
+            return Err(CodecError::InvalidPayload("bad PLM magic or header".into()));
+        }
+        let magic = &model_bytes[0..4];
+        if magic != PLM_MAGIC && magic != PLM2_MAGIC {
+            return Err(CodecError::InvalidPayload("bad PLM magic or header".into()));
         }
         let mut cur = Cursor {
             data: model_bytes,
             off: 4,
         };
         let version = cur.take_u32()?;
-        if version != PLM_VERSION {
+        let valid = (magic == PLM_MAGIC && version == PLM_VERSION)
+            || (magic == PLM2_MAGIC && version == PLM2_VERSION);
+        if !valid {
             return Err(CodecError::InvalidPayload(format!(
-                "unsupported PLM1 version {version}"
+                "unsupported PLM magic/version {version}"
             )));
         }
         let cfg = PlmConfig {
+            version,
             vocab_size: cur.take_u32()? as usize,
             d_model: cur.take_u32()? as usize,
             n_layers: cur.take_u32()? as usize,
@@ -191,7 +207,11 @@ impl PlmModel {
         cdf_exp_lut.copy_from_slice(&cdf_vec);
         silu_lut.copy_from_slice(&silu_vec);
 
-        let embed_w = cur.take_i8(cfg.vocab_size * cfg.d_model)?;
+        let embed_w = if version == PLM2_VERSION {
+            EmbedWeights::I16(cur.take_i16(cfg.vocab_size * cfg.d_model)?)
+        } else {
+            EmbedWeights::I8(cur.take_i8(cfg.vocab_size * cfg.d_model)?)
+        };
         let final_gamma = cur.take_i32(cfg.d_model)?;
         let head_w = cur.take_i8(cfg.vocab_size * cfg.d_model)?;
 
@@ -290,6 +310,11 @@ fn clamp_i8_i64(v: i64) -> i8 {
 }
 
 #[inline]
+fn clamp_i16_i64(v: i64) -> i16 {
+    v.clamp(-32767, 32767) as i16
+}
+
+#[inline]
 fn int_rms_norm(x: &[i8], gamma: &[i32], eps_int: u64, out_shift: u32, out: &mut [i8]) {
     let d = x.len();
     let mut sum_sq = 0i64;
@@ -298,6 +323,31 @@ fn int_rms_norm(x: &[i8], gamma: &[i32], eps_int: u64, out_shift: u32, out: &mut
         sum_sq += vi * vi;
     }
     let mean_sq = (sum_sq as u64) / (d as u64);
+    let denom = isqrt_u64(mean_sq.saturating_add(eps_int)).max(1);
+    let inv_rms_q20 = ((1u64 << 20) / denom) as i64;
+    let rnd = if out_shift > 0 {
+        1i64 << (out_shift - 1)
+    } else {
+        0
+    };
+    for i in 0..d {
+        let mut prod = (x[i] as i64) * inv_rms_q20 * (gamma[i] as i64);
+        if out_shift > 0 {
+            prod = (prod + rnd) >> out_shift;
+        }
+        out[i] = clamp_i8_i64(prod);
+    }
+}
+
+#[inline]
+fn int_rms_norm_i16(x: &[i16], gamma: &[i32], eps_int: u64, out_shift: u32, out: &mut [i8]) {
+    let d = x.len();
+    let mut sum_sq = 0u64;
+    for &v in x {
+        let vi = v as i64;
+        sum_sq += (vi * vi) as u64;
+    }
+    let mean_sq = sum_sq / (d as u64);
     let denom = isqrt_u64(mean_sq.saturating_add(eps_int)).max(1);
     let inv_rms_q20 = ((1u64 << 20) / denom) as i64;
     let rnd = if out_shift > 0 {
@@ -327,6 +377,18 @@ fn int_linear(x: &[i8], lin: &QuantLinear, out: &mut [i8]) {
 }
 
 #[inline]
+fn int_linear_i16(x: &[i8], lin: &QuantLinear, out: &mut [i16]) {
+    for row in 0..lin.out_d {
+        let w_row = &lin.w[row * lin.in_d..(row + 1) * lin.in_d];
+        let acc = dot_i8(x, w_row) as i64;
+        let sh = lin.sh[row];
+        let rnd = if sh > 0 { 1i64 << (sh - 1) } else { 0 };
+        let val = (acc.wrapping_mul(lin.m[row]).wrapping_add(rnd)) >> sh;
+        out[row] = clamp_i16_i64(val);
+    }
+}
+
+#[inline]
 fn apply_rope_i8(
     vec: &[i8],
     cos_row: &[i16],
@@ -351,6 +413,7 @@ struct KvState {
     v: Vec<Vec<i8>>,
     // Pre-allocated scratch buffers (zero allocation in decode loop — llm.asm pattern)
     x: Vec<i8>,
+    x_i16: Vec<i16>,
     xn: Vec<i8>,
     qkv: Vec<i8>,
     q_rot: Vec<i8>,
@@ -359,10 +422,12 @@ struct KvState {
     k_norm: Vec<i8>,
     attn_out: Vec<i8>,
     o_buf: Vec<i8>,
+    o_buf_i16: Vec<i16>,
     gate_buf: Vec<i8>,
     up_buf: Vec<i8>,
     mid_buf: Vec<i8>,
     down_buf: Vec<i8>,
+    down_buf_i16: Vec<i16>,
     scores: Vec<i64>,
     acc_v: Vec<i64>,
     logits: Vec<i32>,
@@ -374,10 +439,12 @@ impl KvState {
         let kv_len = cfg.n_kv_heads * cfg.max_seq_len * cfg.head_dim;
         let qkv_out = (cfg.n_heads + 2 * cfg.n_kv_heads) * cfg.head_dim;
         let o_in = cfg.n_heads * cfg.head_dim;
+        let is_v2 = cfg.version == PLM2_VERSION;
         Self {
             k: (0..cfg.n_layers).map(|_| vec![0i8; kv_len]).collect(),
             v: (0..cfg.n_layers).map(|_| vec![0i8; kv_len]).collect(),
-            x: vec![0; cfg.d_model],
+            x: if is_v2 { Vec::new() } else { vec![0; cfg.d_model] },
+            x_i16: if is_v2 { vec![0; cfg.d_model] } else { Vec::new() },
             xn: vec![0; cfg.d_model],
             qkv: vec![0; qkv_out],
             q_rot: vec![0; o_in],
@@ -385,11 +452,13 @@ impl KvState {
             q_norm: vec![0; cfg.head_dim],
             k_norm: vec![0; cfg.head_dim],
             attn_out: vec![0; o_in],
-            o_buf: vec![0; cfg.d_model],
+            o_buf: if is_v2 { Vec::new() } else { vec![0; cfg.d_model] },
+            o_buf_i16: if is_v2 { vec![0; cfg.d_model] } else { Vec::new() },
             gate_buf: vec![0; cfg.d_ff],
             up_buf: vec![0; cfg.d_ff],
             mid_buf: vec![0; cfg.d_ff],
-            down_buf: vec![0; cfg.d_model],
+            down_buf: if is_v2 { Vec::new() } else { vec![0; cfg.d_model] },
+            down_buf_i16: if is_v2 { vec![0; cfg.d_model] } else { Vec::new() },
             scores: vec![0; cfg.max_seq_len],
             acc_v: vec![0; cfg.head_dim],
             logits: vec![0; cfg.vocab_size],
@@ -407,11 +476,23 @@ impl KvState {
         let cos_row = &model.rope_cos[pos * half..(pos + 1) * half];
         let sin_row = &model.rope_sin[pos * half..(pos + 1) * half];
 
-        self.x
-            .copy_from_slice(&model.embed_w[token_id * cfg.d_model..(token_id + 1) * cfg.d_model]);
+        let is_v2 = cfg.version == PLM2_VERSION;
+        match &model.embed_w {
+            EmbedWeights::I8(ew) => {
+                self.x.copy_from_slice(&ew[token_id * cfg.d_model..(token_id + 1) * cfg.d_model]);
+            }
+            EmbedWeights::I16(ew) => {
+                self.x_i16
+                    .copy_from_slice(&ew[token_id * cfg.d_model..(token_id + 1) * cfg.d_model]);
+            }
+        }
 
         for (l, lw) in model.layers.iter().enumerate() {
-            int_rms_norm(&self.x, &lw.g1, cfg.eps_int, cfg.norm_shift, &mut self.xn);
+            if is_v2 {
+                int_rms_norm_i16(&self.x_i16, &lw.g1, cfg.eps_int, cfg.norm_shift, &mut self.xn);
+            } else {
+                int_rms_norm(&self.x, &lw.g1, cfg.eps_int, cfg.norm_shift, &mut self.xn);
+            }
             int_linear(&self.xn, &lw.qkv, &mut self.qkv);
 
             for h in 0..cfg.n_heads {
@@ -477,26 +558,50 @@ impl KvState {
                 }
             }
 
-            int_linear(&self.attn_out, &lw.o, &mut self.o_buf);
-            for i in 0..cfg.d_model {
-                self.x[i] = clamp_i8_i64(self.x[i] as i64 + self.o_buf[i] as i64);
+            if is_v2 {
+                int_linear_i16(&self.attn_out, &lw.o, &mut self.o_buf_i16);
+                for i in 0..cfg.d_model {
+                    self.x_i16[i] = clamp_i16_i64(self.x_i16[i] as i64 + self.o_buf_i16[i] as i64);
+                }
+                int_rms_norm_i16(&self.x_i16, &lw.g2, cfg.eps_int, cfg.norm_shift, &mut self.xn);
+            } else {
+                int_linear(&self.attn_out, &lw.o, &mut self.o_buf);
+                for i in 0..cfg.d_model {
+                    self.x[i] = clamp_i8_i64(self.x[i] as i64 + self.o_buf[i] as i64);
+                }
+                int_rms_norm(&self.x, &lw.g2, cfg.eps_int, cfg.norm_shift, &mut self.xn);
             }
-
-            int_rms_norm(&self.x, &lw.g2, cfg.eps_int, cfg.norm_shift, &mut self.xn);
             int_linear(&self.xn, &lw.gate, &mut self.gate_buf);
             int_linear(&self.xn, &lw.up, &mut self.up_buf);
             for i in 0..cfg.d_ff {
                 let g_act = model.silu_lut[(self.gate_buf[i] as i32 + 128) as usize] as i32;
                 self.mid_buf[i] = clamp_i8_i64(((g_act * (self.up_buf[i] as i32)) >> 7) as i64);
             }
-            int_linear(&self.mid_buf, &lw.down, &mut self.down_buf);
-            for i in 0..cfg.d_model {
-                self.x[i] = clamp_i8_i64(self.x[i] as i64 + self.down_buf[i] as i64);
+            if is_v2 {
+                int_linear_i16(&self.mid_buf, &lw.down, &mut self.down_buf_i16);
+                for i in 0..cfg.d_model {
+                    self.x_i16[i] = clamp_i16_i64(self.x_i16[i] as i64 + self.down_buf_i16[i] as i64);
+                }
+            } else {
+                int_linear(&self.mid_buf, &lw.down, &mut self.down_buf);
+                for i in 0..cfg.d_model {
+                    self.x[i] = clamp_i8_i64(self.x[i] as i64 + self.down_buf[i] as i64);
+                }
             }
         }
 
         if need_logits {
-            int_rms_norm(&self.x, &model.final_gamma, cfg.eps_int, cfg.norm_shift, &mut self.xn);
+            if is_v2 {
+                int_rms_norm_i16(
+                    &self.x_i16,
+                    &model.final_gamma,
+                    cfg.eps_int,
+                    cfg.norm_shift,
+                    &mut self.xn,
+                );
+            } else {
+                int_rms_norm(&self.x, &model.final_gamma, cfg.eps_int, cfg.norm_shift, &mut self.xn);
+            }
             for v in 0..cfg.vocab_size {
                 let row = &model.head_w[v * cfg.d_model..(v + 1) * cfg.d_model];
                 self.logits[v] = dot_i8(&self.xn, row);

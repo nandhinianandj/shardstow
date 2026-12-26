@@ -21,6 +21,8 @@ import numpy as np
 
 PLM_MAGIC = b"PLM1"
 PLM_VERSION = 1
+PLM2_MAGIC = b"PLM2"
+PLM2_VERSION = 2
 CDF_BITS = 24
 CDF_TOTAL = 1 << CDF_BITS  # 16,777,216
 MAX_CONTINUATIONS = 64
@@ -68,6 +70,14 @@ def clamp_i8_np(arr: np.ndarray) -> np.ndarray:
     return np.clip(arr, -127, 127).astype(np.int8)
 
 
+def clamp_i16(v: int) -> int:
+    if v < -32767:
+        return -32767
+    if v > 32767:
+        return 32767
+    return v
+
+
 def requant_i8_np(acc: np.ndarray, mult: np.ndarray, shift: np.ndarray) -> np.ndarray:
     """(acc * mult + round) >> shift, clamped to [-127, 127], exact int64."""
     prod = acc.astype(np.int64) * mult.astype(np.int64)
@@ -76,6 +86,15 @@ def requant_i8_np(acc: np.ndarray, mult: np.ndarray, shift: np.ndarray) -> np.nd
     # Match Rust arithmetic right shift for signed int64
     out = (prod + rnd) >> sh
     return np.clip(out, -127, 127).astype(np.int8)
+
+
+def requant_i16_np(acc: np.ndarray, mult: np.ndarray, shift: np.ndarray) -> np.ndarray:
+    """(acc * mult + round) >> shift, clamped to [-32767, 32767], exact int64 (PLM2 residual)."""
+    prod = acc.astype(np.int64) * mult.astype(np.int64)
+    sh = shift.astype(np.int64)
+    rnd = np.where(sh > 0, (1 << np.maximum(sh - 1, 0)).astype(np.int64), 0)
+    out = (prod + rnd) >> sh
+    return np.clip(out, -32767, 32767).astype(np.int16)
 
 
 def int_rms_norm_np(x_i8: np.ndarray, gamma_q12: np.ndarray, eps_int: int, out_shift: int) -> np.ndarray:
@@ -278,14 +297,19 @@ class PlmConfig:
     norm_shift: int = 32
     attn_shift: int = 5
     logit_shift: int = 5
+    version: int = 1
 
 
 def save_plm1(path: Path, cfg: PlmConfig, tensors: dict[str, np.ndarray]) -> str:
-    """Serialize config + integer LUTs + per-layer INT8/INT32/INT64 tensors to `PLM1` binary."""
+    """Serialize config + integer LUTs + per-layer tensors to `PLM1` (v1) or `PLM2` (v2, i16 residual)."""
+    if cfg.version == PLM2_VERSION:
+        magic, ver = PLM2_MAGIC, PLM2_VERSION
+    else:
+        magic, ver = PLM_MAGIC, PLM_VERSION
     header = struct.pack(
         "<4s15I",
-        PLM_MAGIC,
-        PLM_VERSION,
+        magic,
+        ver,
         cfg.vocab_size,
         cfg.d_model,
         cfg.n_layers,
@@ -309,7 +333,7 @@ def save_plm1(path: Path, cfg: PlmConfig, tensors: dict[str, np.ndarray]) -> str
         "attn_exp_lut",# (256,) u32
         "cdf_exp_lut", # (256,) u32
         "silu_lut",    # (256,) i8
-        "embed_w",     # (vocab_size, d_model) i8
+        "embed_w",     # (vocab_size, d_model) i8 (PLM1) or i16 (PLM2)
         "final_gamma", # (d_model,) i32
         "head_w",      # (vocab_size, d_model) i8
     ]
@@ -335,10 +359,13 @@ def save_plm1(path: Path, cfg: PlmConfig, tensors: dict[str, np.ndarray]) -> str
 
 def load_plm1(path: Path) -> tuple[PlmConfig, dict[str, np.ndarray]]:
     data = path.read_bytes()
-    if data[:4] != PLM_MAGIC:
-        raise ValueError(f"bad PLM1 magic in {path}")
+    if data[:4] not in (PLM_MAGIC, PLM2_MAGIC):
+        raise ValueError(f"bad PLM magic in {path}")
     vals = struct.unpack("<4s15I", data[:64])
-    assert vals[1] == PLM_VERSION
+    ver = vals[1]
+    assert (vals[0] == PLM_MAGIC and ver == PLM_VERSION) or (vals[0] == PLM2_MAGIC and ver == PLM2_VERSION), (
+        f"mismatched PLM magic/version: {vals[0]!r} / {ver}"
+    )
     cfg = PlmConfig(
         vocab_size=vals[2],
         d_model=vals[3],
@@ -354,6 +381,7 @@ def load_plm1(path: Path) -> tuple[PlmConfig, dict[str, np.ndarray]]:
         norm_shift=vals[13],
         attn_shift=vals[14],
         logit_shift=vals[15],
+        version=ver,
     )
     off = 64
 
@@ -366,13 +394,14 @@ def load_plm1(path: Path) -> tuple[PlmConfig, dict[str, np.ndarray]]:
         off += nbytes
         return arr
 
+    embed_dt = np.int16 if ver == PLM2_VERSION else np.int8
     tensors: dict[str, np.ndarray] = {
         "rope_cos": take((cfg.max_seq_len, cfg.head_dim // 2), np.int16),
         "rope_sin": take((cfg.max_seq_len, cfg.head_dim // 2), np.int16),
         "attn_exp_lut": take((256,), np.uint32),
         "cdf_exp_lut": take((256,), np.uint32),
         "silu_lut": take((256,), np.int8),
-        "embed_w": take((cfg.vocab_size, cfg.d_model), np.int8),
+        "embed_w": take((cfg.vocab_size, cfg.d_model), embed_dt),
         "final_gamma": take((cfg.d_model,), np.int32),
         "head_w": take((cfg.vocab_size, cfg.d_model), np.int8),
     }
@@ -420,6 +449,12 @@ class PlmIntRunner:
     def _linear(self, x_i8: np.ndarray, w_i8: np.ndarray, m_i64: np.ndarray, sh_u8: np.ndarray) -> np.ndarray:
         # Exact INT32 matmul (sum of i8*i8 fits safely in i32 for D <= 130,000)
         acc = (w_i8.astype(np.int32) @ x_i8.astype(np.int32)).astype(np.int64)
+        return requant_i8_np(acc, m_i64, sh_u8)
+
+    def _linear_res(self, x_i8: np.ndarray, w_i8: np.ndarray, m_i64: np.ndarray, sh_u8: np.ndarray) -> np.ndarray:
+        acc = (w_i8.astype(np.int32) @ x_i8.astype(np.int32)).astype(np.int64)
+        if self.cfg.version == PLM2_VERSION:
+            return requant_i16_np(acc, m_i64, sh_u8)
         return requant_i8_np(acc, m_i64, sh_u8)
 
     def _rope(self, vec_i8: np.ndarray, pos: int) -> np.ndarray:
@@ -492,16 +527,22 @@ class PlmIntRunner:
                 for d_idx in range(hd):
                     attn_out[h, d_idx] = clamp_i8(trunc_div_i64(int(acc_v[d_idx]), sum_w))
 
-            ao = self._linear(attn_out.reshape(-1), t[f"{p}.o_w"], t[f"{p}.o_m"], t[f"{p}.o_sh"])
-            x = np.clip(x.astype(np.int32) + ao.astype(np.int32), -127, 127).astype(np.int8)
+            ao = self._linear_res(attn_out.reshape(-1), t[f"{p}.o_w"], t[f"{p}.o_m"], t[f"{p}.o_sh"])
+            if cfg.version == PLM2_VERSION:
+                x = np.clip(x.astype(np.int32) + ao.astype(np.int32), -32767, 32767).astype(np.int16)
+            else:
+                x = np.clip(x.astype(np.int32) + ao.astype(np.int32), -127, 127).astype(np.int8)
 
             xn2 = int_rms_norm_np(x, t[f"{p}.g2"], cfg.eps_int, cfg.norm_shift)
             gate = self._linear(xn2, t[f"{p}.gate_w"], t[f"{p}.gate_m"], t[f"{p}.gate_sh"])
             up = self._linear(xn2, t[f"{p}.up_w"], t[f"{p}.up_m"], t[f"{p}.up_sh"])
             g_act = silu_lut[gate.astype(np.int32) + 128].astype(np.int32)
             mid = np.clip((g_act * up.astype(np.int32)) >> 7, -127, 127).astype(np.int8)
-            dn = self._linear(mid, t[f"{p}.down_w"], t[f"{p}.down_m"], t[f"{p}.down_sh"])
-            x = np.clip(x.astype(np.int32) + dn.astype(np.int32), -127, 127).astype(np.int8)
+            dn = self._linear_res(mid, t[f"{p}.down_w"], t[f"{p}.down_m"], t[f"{p}.down_sh"])
+            if cfg.version == PLM2_VERSION:
+                x = np.clip(x.astype(np.int32) + dn.astype(np.int32), -32767, 32767).astype(np.int16)
+            else:
+                x = np.clip(x.astype(np.int32) + dn.astype(np.int32), -127, 127).astype(np.int8)
 
         if not need_logits:
             return None
@@ -637,7 +678,7 @@ class PlmBatchedEncoder:
             prod = (prod + self.rnd_norm) >> self.cfg.norm_shift
         return torch.clamp(prod, -127, 127).to(torch.int8)
 
-    def _linear(self, x_i8: "Any", layer_idx: int, nm: str) -> "Any":
+    def _linear(self, x_i8: "Any", layer_idx: int, nm: str, to_i16: bool = False) -> "Any":
         import torch
         p = f"l{layer_idx}.{nm}"
         acc = _exact_mm_i32(x_i8, self.t[f"{p}_w"])
@@ -646,6 +687,8 @@ class PlmBatchedEncoder:
         prod = acc * m + meta[f"{nm}_rnd"]
         # PyTorch bitwise_right_shift matches arithmetic right shift for signed int64
         out = torch.bitwise_right_shift(prod, meta[f"{nm}_sh"])
+        if to_i16:
+            return torch.clamp(out, -32767, 32767).to(torch.int16)
         return torch.clamp(out, -127, 127).to(torch.int8)
 
     def _rope(self, x_i8: "Any") -> "Any":
@@ -707,16 +750,22 @@ class PlmBatchedEncoder:
                     out_h = torch.clamp(torch.div(acc_v, sum_w, rounding_mode="trunc"), -127, 127).to(torch.int8)
                     attn_heads.append(out_h)
                 attn_out = torch.cat(attn_heads, dim=-1)  # (T, n_heads * hd)
-                ao = self._linear(attn_out, l, "o")
-                x = torch.clamp(x.to(torch.int32) + ao.to(torch.int32), -127, 127).to(torch.int8)
+                ao = self._linear(attn_out, l, "o", to_i16=(cfg.version == PLM2_VERSION))
+                if cfg.version == PLM2_VERSION:
+                    x = torch.clamp(x.to(torch.int32) + ao.to(torch.int32), -32767, 32767).to(torch.int16)
+                else:
+                    x = torch.clamp(x.to(torch.int32) + ao.to(torch.int32), -127, 127).to(torch.int8)
 
                 xn2 = self._rms_norm(x, self.t[f"{p}.g2"])
                 gate = self._linear(xn2, l, "gate")
                 up = self._linear(xn2, l, "up")
                 g_act = silu_lut[gate.to(torch.int64) + 128].to(torch.int32)
                 mid = torch.clamp(torch.bitwise_right_shift(g_act * up.to(torch.int32), 7), -127, 127).to(torch.int8)
-                dn = self._linear(mid, l, "down")
-                x = torch.clamp(x.to(torch.int32) + dn.to(torch.int32), -127, 127).to(torch.int8)
+                dn = self._linear(mid, l, "down", to_i16=(cfg.version == PLM2_VERSION))
+                if cfg.version == PLM2_VERSION:
+                    x = torch.clamp(x.to(torch.int32) + dn.to(torch.int32), -32767, 32767).to(torch.int16)
+                else:
+                    x = torch.clamp(x.to(torch.int32) + dn.to(torch.int32), -127, 127).to(torch.int8)
 
             xf = self._rms_norm(x, self.t["final_gamma"])
             logits = _exact_mm_i32(xf, self.t["head_w"]).to(torch.int32)
@@ -771,7 +820,7 @@ class PlmBatchedEncoder:
             return out.to(torch.int64)
         return torch.matmul(x_i8.to(torch.float64), w_i8.to(torch.float64).t()).to(torch.int64)
 
-    def _linear_batched(self, x_i8: "Any", layer_idx: int, nm: str) -> "Any":
+    def _linear_batched(self, x_i8: "Any", layer_idx: int, nm: str, to_i16: bool = False) -> "Any":
         import torch
         p = f"l{layer_idx}.{nm}"
         acc = self._exact_mm_batched(x_i8, self.t[f"{p}_w"])
@@ -779,6 +828,8 @@ class PlmBatchedEncoder:
         meta = self.layer_meta[layer_idx]
         prod = acc * m + meta[f"{nm}_rnd"]
         out = torch.bitwise_right_shift(prod, meta[f"{nm}_sh"])
+        if to_i16:
+            return torch.clamp(out, -32767, 32767).to(torch.int16)
         return torch.clamp(out, -127, 127).to(torch.int8)
 
     def _rope_batched(self, x_i8: "Any") -> "Any":
@@ -836,11 +887,17 @@ class PlmBatchedEncoder:
                     use_tc_attn = (t_len % 32 == 0) and (t_len % 64 == 0) and (hd >= 16) and ((hd & (hd - 1)) == 0)
                     m_rows = b_sz * t_len
 
-                    def _lin_fast(inp_3d: Any, key: str, m_vec: Any, sh_vec: Any) -> Any:
+                    is_v2 = (cfg.version == PLM2_VERSION)
+
+                    def _lin_fast(inp_3d: Any, key: str, m_vec: Any, sh_vec: Any, to_i16: bool = False) -> Any:
                         if use_tc_mm:
                             acc_i32 = torch._int_mm(inp_3d.contiguous().view(m_rows, -1), self._w_i8_t[key])
+                            if to_i16:
+                                return tp.requant_i32_to_i16_triton(acc_i32, m_vec, sh_vec).view(b_sz, t_len, -1)
                             return tp.requant_i32_to_i8_triton(acc_i32, m_vec, sh_vec).view(b_sz, t_len, -1)
                         acc_f32 = torch.matmul(inp_3d.to(torch.float32), self._w_f32_t[key])
+                        if to_i16:
+                            return tp.requant_f32_to_i16_triton(acc_f32, m_vec, sh_vec)
                         return tp.requant_f32_to_i8_triton(acc_f32, m_vec, sh_vec)
 
                     for l in range(cfg.n_layers):
@@ -874,15 +931,21 @@ class PlmBatchedEncoder:
                             attn_out = tp.softmax_wv_exact_triton(
                                 dots_f32, v, self._attn_lut_i32, cfg.attn_shift, cfg.n_heads, cfg.n_kv_heads
                             )
-                        ao = _lin_fast(attn_out, f"{p}.o_w", self.t[f"{p}.o_m"], self.t[f"{p}.o_sh"])
-                        x = torch.clamp(x.to(torch.int16) + ao.to(torch.int16), -127, 127).to(torch.int8)
+                        ao = _lin_fast(attn_out, f"{p}.o_w", self.t[f"{p}.o_m"], self.t[f"{p}.o_sh"], to_i16=is_v2)
+                        if is_v2:
+                            x = torch.clamp(x.to(torch.int32) + ao.to(torch.int32), -32767, 32767).to(torch.int16)
+                        else:
+                            x = torch.clamp(x.to(torch.int16) + ao.to(torch.int16), -127, 127).to(torch.int8)
 
                         xn2 = tp.rms_norm_i8_triton(x, self.t[f"{p}.g2"], cfg.eps_int, cfg.norm_shift)
                         gate = _lin_fast(xn2, f"{p}.gate_w", self.t[f"{p}.gate_m"], self.t[f"{p}.gate_sh"])
                         up = _lin_fast(xn2, f"{p}.up_w", self.t[f"{p}.up_m"], self.t[f"{p}.up_sh"])
                         mid = tp.silu_mul_i8_triton(gate, up, silu_lut)
-                        dn = _lin_fast(mid, f"{p}.down_w", self.t[f"{p}.down_m"], self.t[f"{p}.down_sh"])
-                        x = torch.clamp(x.to(torch.int16) + dn.to(torch.int16), -127, 127).to(torch.int8)
+                        dn = _lin_fast(mid, f"{p}.down_w", self.t[f"{p}.down_m"], self.t[f"{p}.down_sh"], to_i16=is_v2)
+                        if is_v2:
+                            x = torch.clamp(x.to(torch.int32) + dn.to(torch.int32), -32767, 32767).to(torch.int16)
+                        else:
+                            x = torch.clamp(x.to(torch.int16) + dn.to(torch.int16), -127, 127).to(torch.int8)
 
                     xf = tp.rms_norm_i8_triton(x, self.t["final_gamma"], cfg.eps_int, cfg.norm_shift)
                     lo_out = torch.empty((b_sz, t_len), dtype=torch.int32, device=self.device)
@@ -942,16 +1005,22 @@ class PlmBatchedEncoder:
                         acc_v = torch.matmul(w.to(torch.float64), v.to(torch.float64)).to(torch.int64)
                     out_h = torch.clamp(torch.div(acc_v, sum_w, rounding_mode="trunc"), -127, 127).to(torch.int8)
                     attn_out = out_h.transpose(1, 2).contiguous().view(b_sz, t_len, cfg.n_heads * hd)
-                    ao = self._linear_batched(attn_out, l, "o")
-                    x = torch.clamp(x.to(torch.int32) + ao.to(torch.int32), -127, 127).to(torch.int8)
+                    ao = self._linear_batched(attn_out, l, "o", to_i16=(cfg.version == PLM2_VERSION))
+                    if cfg.version == PLM2_VERSION:
+                        x = torch.clamp(x.to(torch.int32) + ao.to(torch.int32), -32767, 32767).to(torch.int16)
+                    else:
+                        x = torch.clamp(x.to(torch.int32) + ao.to(torch.int32), -127, 127).to(torch.int8)
 
                     xn2 = self._rms_norm(x, self.t[f"{p}.g2"])
                     gate = self._linear_batched(xn2, l, "gate")
                     up = self._linear_batched(xn2, l, "up")
                     g_act = silu_lut[gate.to(torch.int64) + 128].to(torch.int32)
                     mid = torch.clamp(torch.bitwise_right_shift(g_act * up.to(torch.int32), 7), -127, 127).to(torch.int8)
-                    dn = self._linear_batched(mid, l, "down")
-                    x = torch.clamp(x.to(torch.int32) + dn.to(torch.int32), -127, 127).to(torch.int8)
+                    dn = self._linear_batched(mid, l, "down", to_i16=(cfg.version == PLM2_VERSION))
+                    if cfg.version == PLM2_VERSION:
+                        x = torch.clamp(x.to(torch.int32) + dn.to(torch.int32), -32767, 32767).to(torch.int16)
+                    else:
+                        x = torch.clamp(x.to(torch.int32) + dn.to(torch.int32), -127, 127).to(torch.int8)
 
                 xf = self._rms_norm(x, self.t["final_gamma"])
                 lo_out = torch.empty((b_sz, t_len), dtype=torch.int64, device=self.device)

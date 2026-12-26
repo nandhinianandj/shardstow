@@ -59,7 +59,8 @@ def rms_norm_i8_triton(x_i8: torch.Tensor, gamma_i32: torch.Tensor, eps_int: int
     d = orig_shape[-1]
     x_2d = x_i8.contiguous().view(-1, d)
     n_rows = x_2d.shape[0]
-    out = torch.empty_like(x_2d)
+    # Allocate explicit int8 output so the same kernel accepts int8 (PLM1) or int16 (PLM2) residuals.
+    out = torch.empty((n_rows, d), dtype=torch.int8, device=x_i8.device)
     block_d = triton.next_power_of_2(d)
     _rms_norm_i8_kernel[(n_rows,)](
         x_2d, gamma_i32, out, D=d, eps_int=int(eps_int), norm_shift=norm_shift, BLOCK_D=block_d
@@ -102,6 +103,40 @@ def requant_i32_to_i8_triton(acc_i32: torch.Tensor, m_i64: torch.Tensor, sh_u8: 
 
 
 @triton.jit
+def _requant_i32_to_i16_kernel(
+    ACC_ptr,
+    M_ptr,
+    SH_ptr,
+    OUT_ptr,
+    N_ROWS,
+    OUT_D,
+    BLOCK_C: tl.constexpr,
+):
+    row = tl.program_id(0)
+    col_blk = tl.program_id(1)
+    offs = col_blk * BLOCK_C + tl.arange(0, BLOCK_C)
+    mask = offs < OUT_D
+    acc = tl.load(ACC_ptr + row * OUT_D + offs, mask=mask, other=0).to(tl.int64)
+    m = tl.load(M_ptr + offs, mask=mask, other=0).to(tl.int64)
+    sh = tl.load(SH_ptr + offs, mask=mask, other=0).to(tl.int64)
+    rnd = tl.where(sh > 0, (tl.full((BLOCK_C,), 1, tl.int64) << tl.maximum(sh - 1, 0)), 0)
+    val = (acc * m + rnd) >> sh
+    out = _iclamp(val, -32767, 32767).to(tl.int16)
+    tl.store(OUT_ptr + row * OUT_D + offs, out, mask=mask)
+
+
+def requant_i32_to_i16_triton(acc_i32: torch.Tensor, m_i64: torch.Tensor, sh_u8: torch.Tensor) -> torch.Tensor:
+    orig_shape = acc_i32.shape
+    out_d = orig_shape[-1]
+    acc_2d = acc_i32.contiguous().view(-1, out_d)
+    n_rows = acc_2d.shape[0]
+    out = torch.empty((n_rows, out_d), dtype=torch.int16, device=acc_i32.device)
+    grid = (n_rows, triton.cdiv(out_d, 256))
+    _requant_i32_to_i16_kernel[grid](acc_2d, m_i64, sh_u8, out, n_rows, out_d, BLOCK_C=256)
+    return out.view(orig_shape)
+
+
+@triton.jit
 def _requant_f32_to_i8_kernel(
     ACC_ptr,
     M_ptr,
@@ -132,6 +167,40 @@ def requant_f32_to_i8_triton(acc_f32: torch.Tensor, m_i64: torch.Tensor, sh_u8: 
     out = torch.empty((n_rows, out_d), dtype=torch.int8, device=acc_f32.device)
     grid = (n_rows, triton.cdiv(out_d, 256))
     _requant_f32_to_i8_kernel[grid](acc_2d, m_i64, sh_u8, out, n_rows, out_d, BLOCK_C=256)
+    return out.view(orig_shape)
+
+
+@triton.jit
+def _requant_f32_to_i16_kernel(
+    ACC_ptr,
+    M_ptr,
+    SH_ptr,
+    OUT_ptr,
+    N_ROWS,
+    OUT_D,
+    BLOCK_C: tl.constexpr,
+):
+    row = tl.program_id(0)
+    col_blk = tl.program_id(1)
+    offs = col_blk * BLOCK_C + tl.arange(0, BLOCK_C)
+    mask = offs < OUT_D
+    acc = tl.load(ACC_ptr + row * OUT_D + offs, mask=mask, other=0.0).to(tl.int64)
+    m = tl.load(M_ptr + offs, mask=mask, other=0).to(tl.int64)
+    sh = tl.load(SH_ptr + offs, mask=mask, other=0).to(tl.int64)
+    rnd = tl.where(sh > 0, (tl.full((BLOCK_C,), 1, tl.int64) << tl.maximum(sh - 1, 0)), 0)
+    val = (acc * m + rnd) >> sh
+    out = _iclamp(val, -32767, 32767).to(tl.int16)
+    tl.store(OUT_ptr + row * OUT_D + offs, out, mask=mask)
+
+
+def requant_f32_to_i16_triton(acc_f32: torch.Tensor, m_i64: torch.Tensor, sh_u8: torch.Tensor) -> torch.Tensor:
+    orig_shape = acc_f32.shape
+    out_d = orig_shape[-1]
+    acc_2d = acc_f32.contiguous().view(-1, out_d)
+    n_rows = acc_2d.shape[0]
+    out = torch.empty((n_rows, out_d), dtype=torch.int16, device=acc_f32.device)
+    grid = (n_rows, triton.cdiv(out_d, 256))
+    _requant_f32_to_i16_kernel[grid](acc_2d, m_i64, sh_u8, out, n_rows, out_d, BLOCK_C=256)
     return out.view(orig_shape)
 
 

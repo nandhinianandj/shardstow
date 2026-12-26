@@ -228,6 +228,9 @@ def _build_plm1_tensors(
 ) -> tuple[PlmConfig, dict[str, np.ndarray]]:
     """Quantize `model` weights/LUTs into PLM1 tensors for a given `(res_scale, logit_span_real)`."""
     export_cfg = PlmConfig(**cfg.__dict__)
+    is_v2 = (export_cfg.version == 2)
+    res_clip = 32767 if is_v2 else 127
+    res_dt = np.int16 if is_v2 else np.int8
     half = export_cfg.head_dim // 2
     inv_freq = 1.0 / (10000.0 ** (np.arange(0, half, dtype=np.float64) / half))
     pos = np.arange(export_cfg.max_seq_len, dtype=np.float64)[:, None]
@@ -243,8 +246,8 @@ def _build_plm1_tensors(
     silu_lut = np.clip(np.rint(silu_vals * 32.0), -127, 127).astype(np.int8)
 
     embed_w = np.clip(
-        np.rint(model.embed.weight.detach().cpu().float().numpy() / res_scale), -127, 127
-    ).astype(np.int8)
+        np.rint(model.embed.weight.detach().cpu().float().numpy() / res_scale), -res_clip, res_clip
+    ).astype(res_dt)
     head_fp = model.head.weight.detach().cpu().float().numpy()
     head_max = max(float(np.abs(head_fp).max()), 1e-6)
     head_scale = head_max / 127.0
@@ -372,24 +375,33 @@ def export_plm1_from_torch(
         span = (logits_fp.amax(dim=-1) - logits_fp.amin(dim=-1))
         logit_span_real = float(span.quantile(0.995).item())
 
-    # Search candidate residual full-scale ranges (real value mapped to ±127) via exact INT8 NLL.
-    cand_reals = sorted({
-        round(max(emb_max, 2.54), 3),
-        round(max(res_p99), 3),
-        round(max(res_p995), 3),
-        round(max(res_p999), 3),
-        round(max(res_max), 3),
-        round(max(res_p99) * 1.5, 3),
-        round(max(res_p995) * 1.5, 3),
-        round(max(res_p995) * 2.0, 3),
-    })
+    # Search candidate residual full-scale ranges (real value mapped to ±res_clip) via exact INT NLL.
+    is_v2 = (cfg.version == 2)
+    res_clip = 32767.0 if is_v2 else 127.0
+    if is_v2:
+        cand_reals = sorted({
+            round(max(max(res_p999), 16.0) * 1.25, 3),
+            round(max(max(res_max), 16.0) * 1.25, 3),
+            round(max(max(res_max), 16.0) * 2.0, 3),
+        })
+    else:
+        cand_reals = sorted({
+            round(max(emb_max, 2.54), 3),
+            round(max(res_p99), 3),
+            round(max(res_p995), 3),
+            round(max(res_p999), 3),
+            round(max(res_max), 3),
+            round(max(res_p99) * 1.5, 3),
+            round(max(res_p995) * 1.5, 3),
+            round(max(res_p995) * 2.0, 3),
+        })
     calib_batches = [row.tolist() for row in calib_ids[:2].cpu()]
     best_nll = float("inf")
     best_res_real = cand_reals[0]
     best_cfg = cfg
     best_tensors: dict[str, np.ndarray] = {}
     for res_real in cand_reals:
-        res_scale = max(res_real / 127.0, 1e-6)
+        res_scale = max(res_real / res_clip, 1e-6)
         ecfg, tens = _build_plm1_tensors(model, cfg, res_scale, logit_span_real)
         nll = _eval_int8_nll(ecfg, tens, calib_batches, dev_str)
         if nll < best_nll:
@@ -401,8 +413,9 @@ def export_plm1_from_torch(
     model_path = out_dir / "model.bin"
     sha = save_plm1(model_path, best_cfg, best_tensors)
     calib_info = {
+        "plm_version": best_cfg.version,
         "res_real_full_scale": round(best_res_real, 4),
-        "res_scale": round(best_res_real / 127.0, 6),
+        "res_scale": round(best_res_real / res_clip, 6),
         "logit_span_p995": round(logit_span_real, 4),
         "logit_shift": best_cfg.logit_shift,
         "calib_int8_nll": round(best_nll, 4),
@@ -425,7 +438,7 @@ def _write_manifest(
     manifest: dict[str, Any] = {
         "schema": "pocketlib-model-manifest-v1",
         "codec_id": 3,
-        "codec_name": "ilogs-qwen3-plm1-cdf24",
+        "codec_name": "ilogs-qwen3-plm2-i16res-cdf24" if cfg.version == 2 else "ilogs-qwen3-plm1-cdf24",
         "params": n_params,
         "model_bin": "model.bin",
         "model_bytes": model_bytes,
@@ -462,6 +475,7 @@ def main() -> int:
     ap.add_argument("--lr", type=float, default=1.5e-3)
     ap.add_argument("--skip-entropy-q16", type=int, default=65_536, help="1.0 bit in Q16")
     ap.add_argument("--reexport-from", type=Path, default=None, help="Re-export an existing model_fp.pt dir with calibrated INT8 PTQ")
+    ap.add_argument("--plm-version", type=int, choices=[1, 2], default=1, help="PLM1 (i8 residual) or PLM2 (i16 residual)")
     args = ap.parse_args()
 
     if args.check_env:
@@ -476,6 +490,7 @@ def main() -> int:
         src_dir = args.reexport_from
         ckpt = torch.load(src_dir / "model_fp.pt", map_location="cpu", weights_only=False)
         cfg = PlmConfig(**ckpt["cfg"])
+        cfg.version = args.plm_version
         model = CompactQwen3(cfg).to(device).eval()
         model.load_state_dict(ckpt["state_dict"])
         n_params = sum(p.numel() for p in model.parameters())
@@ -536,6 +551,7 @@ def main() -> int:
         max_seq_len=args.max_seq_len,
         ngram_order=4,
         skip_entropy_q16=args.skip_entropy_q16,
+        version=args.plm_version,
     )
     torch.manual_seed(42)
     model = CompactQwen3(cfg).to(device)

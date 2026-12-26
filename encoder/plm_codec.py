@@ -601,6 +601,8 @@ class PlmBatchedEncoder:
             self.layer_meta.append(meta)
 
         self._use_triton = False
+        self._use_int_mm = False
+        self._w_i8_t: dict[str, Any] = {}
         self._w_f32_t: dict[str, Any] = {}
         if self.device.type == "cuda":
             try:
@@ -609,10 +611,16 @@ class PlmBatchedEncoder:
                 self._use_triton = True
                 self._attn_lut_i32 = self.t["attn_exp_lut"].to(torch.int32).contiguous()
                 self._cdf_lut_i64 = self.t["cdf_exp_lut"].to(torch.int64).contiguous()
-                # Pre-cast exact transposed FP32 weights once (~64 MB VRAM for 16 MB INT8 model).
-                for k, v in self.t.items():
-                    if (k.endswith("_w") and k != "embed_w") and v.shape[-1] <= 1024:
-                        self._w_f32_t[k] = v.to(torch.float32).t().contiguous()
+                self._use_int_mm = hasattr(torch, "_int_mm") and (cfg.d_model % 8 == 0) and (cfg.d_ff % 8 == 0) and (cfg.vocab_size % 8 == 0)
+                if self._use_int_mm:
+                    # Zero extra VRAM: .t() is a column-major view over existing int8 weights!
+                    for k, v in self.t.items():
+                        if k.endswith("_w") and k != "embed_w":
+                            self._w_i8_t[k] = v.t()
+                else:
+                    for k, v in self.t.items():
+                        if (k.endswith("_w") and k != "embed_w") and v.shape[-1] <= 1024:
+                            self._w_f32_t[k] = v.to(torch.float32).t().contiguous()
             except ImportError:
                 pass
 
@@ -824,12 +832,21 @@ class PlmBatchedEncoder:
             with torch.no_grad():
                 if self._use_triton:
                     tp = self._tp
+                    use_tc_mm = self._use_int_mm and (b_sz * t_len > 16)
+                    use_tc_attn = (t_len % 32 == 0) and (t_len % 64 == 0) and (hd >= 16) and ((hd & (hd - 1)) == 0)
+                    m_rows = b_sz * t_len
+
+                    def _lin_fast(inp_3d: Any, key: str, m_vec: Any, sh_vec: Any) -> Any:
+                        if use_tc_mm:
+                            acc_i32 = torch._int_mm(inp_3d.contiguous().view(m_rows, -1), self._w_i8_t[key])
+                            return tp.requant_i32_to_i8_triton(acc_i32, m_vec, sh_vec).view(b_sz, t_len, -1)
+                        acc_f32 = torch.matmul(inp_3d.to(torch.float32), self._w_f32_t[key])
+                        return tp.requant_f32_to_i8_triton(acc_f32, m_vec, sh_vec)
+
                     for l in range(cfg.n_layers):
                         p = f"l{l}"
                         xn = tp.rms_norm_i8_triton(x, self.t[f"{p}.g1"], cfg.eps_int, cfg.norm_shift)
-                        xn_f32 = xn.to(torch.float32)
-                        qkv_acc = torch.matmul(xn_f32, self._w_f32_t[f"{p}.qkv_w"])
-                        qkv = tp.requant_f32_to_i8_triton(qkv_acc, self.t[f"{p}.qkv_m"], self.t[f"{p}.qkv_sh"])
+                        qkv = _lin_fast(xn, f"{p}.qkv_w", self.t[f"{p}.qkv_m"], self.t[f"{p}.qkv_sh"])
                         q = tp.rms_norm_rope_bhtd_triton(
                             qkv[..., :q_end].view(b_sz, t_len, cfg.n_heads, hd),
                             self.t[f"{p}.gq"],
@@ -847,30 +864,24 @@ class PlmBatchedEncoder:
                             cfg.norm_shift,
                         )
                         v = qkv[..., k_end:].view(b_sz, t_len, cfg.n_kv_heads, hd).transpose(1, 2)
-                        k_rep = k.repeat_interleave(g, dim=1) if g > 1 else k
-                        dots_f32 = torch.matmul(q.to(torch.float32), k_rep.to(torch.float32).transpose(-1, -2))
-                        attn_out = tp.softmax_wv_exact_triton(
-                            dots_f32, v, self._attn_lut_i32, cfg.attn_shift, cfg.n_heads, cfg.n_kv_heads
-                        )
-                        ao_acc = torch.matmul(attn_out.to(torch.float32), self._w_f32_t[f"{p}.o_w"])
-                        ao = tp.requant_f32_to_i8_triton(ao_acc, self.t[f"{p}.o_m"], self.t[f"{p}.o_sh"])
+                        if use_tc_attn:
+                            attn_out = tp.attn_tc_2pass_triton(
+                                q, k, v, self._attn_lut_i32, cfg.attn_shift, cfg.n_heads, cfg.n_kv_heads
+                            )
+                        else:
+                            k_rep = k.repeat_interleave(g, dim=1) if g > 1 else k
+                            dots_f32 = torch.matmul(q.to(torch.float32), k_rep.to(torch.float32).transpose(-1, -2))
+                            attn_out = tp.softmax_wv_exact_triton(
+                                dots_f32, v, self._attn_lut_i32, cfg.attn_shift, cfg.n_heads, cfg.n_kv_heads
+                            )
+                        ao = _lin_fast(attn_out, f"{p}.o_w", self.t[f"{p}.o_m"], self.t[f"{p}.o_sh"])
                         x = torch.clamp(x.to(torch.int16) + ao.to(torch.int16), -127, 127).to(torch.int8)
 
                         xn2 = tp.rms_norm_i8_triton(x, self.t[f"{p}.g2"], cfg.eps_int, cfg.norm_shift)
-                        xn2_f32 = xn2.to(torch.float32)
-                        gate = tp.requant_f32_to_i8_triton(
-                            torch.matmul(xn2_f32, self._w_f32_t[f"{p}.gate_w"]),
-                            self.t[f"{p}.gate_m"],
-                            self.t[f"{p}.gate_sh"],
-                        )
-                        up = tp.requant_f32_to_i8_triton(
-                            torch.matmul(xn2_f32, self._w_f32_t[f"{p}.up_w"]),
-                            self.t[f"{p}.up_m"],
-                            self.t[f"{p}.up_sh"],
-                        )
+                        gate = _lin_fast(xn2, f"{p}.gate_w", self.t[f"{p}.gate_m"], self.t[f"{p}.gate_sh"])
+                        up = _lin_fast(xn2, f"{p}.up_w", self.t[f"{p}.up_m"], self.t[f"{p}.up_sh"])
                         mid = tp.silu_mul_i8_triton(gate, up, silu_lut)
-                        dn_acc = torch.matmul(mid.to(torch.float32), self._w_f32_t[f"{p}.down_w"])
-                        dn = tp.requant_f32_to_i8_triton(dn_acc, self.t[f"{p}.down_m"], self.t[f"{p}.down_sh"])
+                        dn = _lin_fast(mid, f"{p}.down_w", self.t[f"{p}.down_m"], self.t[f"{p}.down_sh"])
                         x = torch.clamp(x.to(torch.int16) + dn.to(torch.int16), -127, 127).to(torch.int8)
 
                     xf = tp.rms_norm_i8_triton(x, self.t["final_gamma"], cfg.eps_int, cfg.norm_shift)
@@ -878,10 +889,18 @@ class PlmBatchedEncoder:
                     hi_out = torch.empty((b_sz, t_len), dtype=torch.int32, device=self.device)
                     for bs0 in range(0, b_sz, cdf_sub_batch):
                         bs1 = min(b_sz, bs0 + cdf_sub_batch)
-                        logits_f32 = torch.matmul(xf[bs0:bs1].to(torch.float32), self._w_f32_t["head_w"])
-                        lo_s, hi_s = tp.cdf_bounds_triton(
-                            logits_f32, tgt_all[bs0:bs1], self._cdf_lut_i64, v_sz, rem, cfg.logit_shift
-                        )
+                        if use_tc_mm and (bs1 - bs0) * t_len > 16:
+                            logits_i32 = torch._int_mm(
+                                xf[bs0:bs1].contiguous().view((bs1 - bs0) * t_len, -1), self._w_i8_t["head_w"]
+                            ).view(bs1 - bs0, t_len, v_sz)
+                            lo_s, hi_s = tp.cdf_bounds_i32_triton(
+                                logits_i32, tgt_all[bs0:bs1], self._cdf_lut_i64, v_sz, rem, cfg.logit_shift
+                            )
+                        else:
+                            logits_f32 = torch.matmul(xf[bs0:bs1].to(torch.float32), self._w_f32_t["head_w"])
+                            lo_s, hi_s = tp.cdf_bounds_triton(
+                                logits_f32, tgt_all[bs0:bs1], self._cdf_lut_i64, v_sz, rem, cfg.logit_shift
+                            )
                         lo_out[bs0:bs1] = lo_s
                         hi_out[bs0:bs1] = hi_s
                     return lo_out.cpu().numpy().view(np.uint32), hi_out.cpu().numpy().view(np.uint32)
@@ -999,15 +1018,9 @@ class PlmBatchedEncoder:
 
         lo_per_ch = [np.empty(len(t), dtype=np.uint32) for t in chapters_tokens]
         hi_per_ch = [np.empty(len(t), dtype=np.uint32) for t in chapters_tokens]
-
-        for j0 in range(0, len(jobs), batch_chunks):
-            j1 = min(len(jobs), j0 + batch_chunks)
-            in_bt = np.stack(in_rows[j0:j1], axis=0)
-            tgt_bt = np.stack(tgt_rows[j0:j1], axis=0)
-            lo_bt, hi_bt = self.prefill_batch_cdf_bounds(in_bt, tgt_bt)
-            for k, (ci, base, rlen) in enumerate(jobs[j0:j1]):
-                lo_per_ch[ci][base:base + rlen] = lo_bt[k, :rlen]
-                hi_per_ch[ci][base:base + rlen] = hi_bt[k, :rlen]
+        remaining_chunks = [0] * len(chapters_tokens)
+        for ci, _, _ in jobs:
+            remaining_chunks[ci] += 1
 
         def _finish(ci: int) -> tuple[bytes, int]:
             return pack_chapter_fast(
@@ -1019,7 +1032,29 @@ class PlmBatchedEncoder:
                 cfg.skip_entropy_q16,
             )
 
+        # Overlap CPU C11 fast_cdf packing with GPU batches as each chapter's last chunk completes.
         if workers > 1 and len(chapters_tokens) > 1:
+            futures: list[Any] = [None] * len(chapters_tokens)
             with ThreadPoolExecutor(max_workers=min(workers, len(chapters_tokens))) as pool:
-                return list(pool.map(_finish, range(len(chapters_tokens))))
+                for j0 in range(0, len(jobs), batch_chunks):
+                    j1 = min(len(jobs), j0 + batch_chunks)
+                    in_bt = np.stack(in_rows[j0:j1], axis=0)
+                    tgt_bt = np.stack(tgt_rows[j0:j1], axis=0)
+                    lo_bt, hi_bt = self.prefill_batch_cdf_bounds(in_bt, tgt_bt)
+                    for k, (ci, base, rlen) in enumerate(jobs[j0:j1]):
+                        lo_per_ch[ci][base:base + rlen] = lo_bt[k, :rlen]
+                        hi_per_ch[ci][base:base + rlen] = hi_bt[k, :rlen]
+                        remaining_chunks[ci] -= 1
+                        if remaining_chunks[ci] == 0:
+                            futures[ci] = pool.submit(_finish, ci)
+                return [f.result() for f in futures]
+
+        for j0 in range(0, len(jobs), batch_chunks):
+            j1 = min(len(jobs), j0 + batch_chunks)
+            in_bt = np.stack(in_rows[j0:j1], axis=0)
+            tgt_bt = np.stack(tgt_rows[j0:j1], axis=0)
+            lo_bt, hi_bt = self.prefill_batch_cdf_bounds(in_bt, tgt_bt)
+            for k, (ci, base, rlen) in enumerate(jobs[j0:j1]):
+                lo_per_ch[ci][base:base + rlen] = lo_bt[k, :rlen]
+                hi_per_ch[ci][base:base + rlen] = hi_bt[k, :rlen]
         return [_finish(ci) for ci in range(len(chapters_tokens))]

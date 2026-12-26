@@ -1,5 +1,5 @@
 // Fast deterministic C11 packer for PLM1 online 1..4-gram skip + CDF-24 arithmetic coding.
-// Bit-for-bit identical to `crates/pocketlib-codecs/src/int_coder.rs` and `encoder/plm_codec.py`.
+// Bit-for-bit identical to `crates/shardstow-codecs/src/int_coder.rs` and `encoder/plm_codec.py`.
 // Compiled on demand by `encoder/fast_cdf.py` with `-O3 -shared -fPIC` (zero external deps).
 #include <stdint.h>
 #include <stdlib.h>

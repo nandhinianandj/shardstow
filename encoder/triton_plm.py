@@ -1,7 +1,7 @@
 """Exact integer Triton kernels for fast TB-scale PLM1 offline packing (Decision D3).
 
 Every kernel performs bit-for-bit identical integer math to `encoder/plm_codec.py` and
-`crates/pocketlib-codecs/src/ilogs_int.rs` while eliminating `int64` global-memory traffic
+`crates/shardstow-codecs/src/ilogs_int.rs` while eliminating `int64` global-memory traffic
 and fusing multi-pass softmax/requant/CDF reductions into registers.
 """
 

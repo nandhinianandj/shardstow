@@ -1,7 +1,7 @@
-# pocketlib Encoder Pipeline (Gate 2/3 — Offline Linux/CUDA)
+# shardstow Encoder Pipeline (Gate 2/3 — Offline Linux/CUDA)
 
-GPU/Python offline tooling strictly isolated from the Rust reader crates (`pocketlib-core`,
-`pocketlib-codecs`, `pocketlib-usb`, `pocketlib-ffi`).
+GPU/Python offline tooling strictly isolated from the Rust reader crates (`shardstow-core`,
+`shardstow-codecs`, `shardstow-usb`, `shardstow-ffi`).
 
 ## Locked Gate 0 / Checkpoint B Architecture
 - **Backbone:** `ilogs-qwen3` integer batched architecture (layer-pruned, fine-tuned on English prose)
@@ -32,7 +32,7 @@ uv pip install --python encoder/.venv/bin/python -e bench/vendor/ilogs --no-deps
 ```bash
 encoder/.venv/bin/python encoder/ingest_diet.py --input bench/corpora/gutenberg_100mb.txt --max-bytes 2000000 --out-dir ./tmp_vault_src
 encoder/.venv/bin/python encoder/pack_vault.py --chapters ./tmp_vault_src/chapters.jsonl --out-dir ./tmp_vault --codec zstd-dict
-cargo run -p pocketlib-server -- --ingest-seed ./tmp_vault/catalog_seed.json --root ./tmp_vault
-cargo run -p pocketlib-usb -- --root ./tmp_vault verify
-cargo run -p pocketlib-usb -- --root ./tmp_vault search "chapter"
+cargo run -p shardstow-server -- --ingest-seed ./tmp_vault/catalog_seed.json --root ./tmp_vault
+cargo run -p shardstow-usb -- --root ./tmp_vault verify
+cargo run -p shardstow-usb -- --root ./tmp_vault search "chapter"
 ```

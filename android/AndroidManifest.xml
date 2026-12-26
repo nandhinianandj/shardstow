@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.pocketlib.app"
+    package="com.shardstow.app"
     android:versionCode="1"
     android:versionName="0.1.0">
 
@@ -30,7 +30,7 @@
 
         <provider
             android:name=".ExportProvider"
-            android:authorities="com.pocketlib.app.exports"
+            android:authorities="com.shardstow.app.exports"
             android:exported="false"
             android:grantUriPermissions="true" />
     </application>

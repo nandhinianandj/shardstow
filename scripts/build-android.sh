@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Portable Android aarch64 build script for pocketlib-usb (uses Seek+Read, zero CUDA, zero mmap).
+# Portable Android aarch64 build script for shardstow-usb (uses Seek+Read, zero CUDA, zero mmap).
 NDK_DIR="${ANDROID_NDK_HOME:-${HOME}/Downloads/android-ndk-r30}"
 API="${ANDROID_API:-24}"
 HOST_TAG="linux-x86_64"
@@ -19,7 +19,7 @@ export RANLIB_aarch64_linux_android="${BIN_DIR}/llvm-ranlib"
 
 PROFILE="${1:-release}"
 shift || true
-FLAGS=(--target aarch64-linux-android -p pocketlib-usb)
+FLAGS=(--target aarch64-linux-android -p shardstow-usb)
 if [[ "${PROFILE}" == "release" ]]; then
   FLAGS+=(--release)
 fi
@@ -27,6 +27,6 @@ FLAGS+=("$@")
 
 cargo build "${FLAGS[@]}"
 
-OUT="target/aarch64-linux-android/${PROFILE}/pocketlib-usb"
+OUT="target/aarch64-linux-android/${PROFILE}/shardstow-usb"
 ls -lh "${OUT}"
 file "${OUT}"

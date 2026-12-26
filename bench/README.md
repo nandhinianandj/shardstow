@@ -1,4 +1,4 @@
-# pocketlib Gate 0 Benchmark Harness
+# shardstow Gate 0 Benchmark Harness
 
 Reproducible benchmark comparing classical and neural lossless compressors on:
 - **100 MB clean English prose** (`corpora/gutenberg_100mb.txt`, Project Gutenberg stripped of boilerplate headers/footers)

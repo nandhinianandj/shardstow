@@ -1,8 +1,8 @@
-"""PLM1 — PocketLib Deterministic Integer Model v1 (Spec v1.0 Decision D3).
+"""PLM1 — ShardStow Deterministic Integer Model v1 (Spec v1.0 Decision D3).
 
 Shared exact integer equations executed identically by:
   - Python / PyTorch (`encoder/pack_vault.py`, supports CUDA-batched integer matmul prefill)
-  - Rust CPU (`crates/pocketlib-codecs/src/ilogs_int.rs`, AVX2 / NEON / scalar `dot_i8`)
+  - Rust CPU (`crates/shardstow-codecs/src/ilogs_int.rs`, AVX2 / NEON / scalar `dot_i8`)
 
 Zero floating point anywhere in inference, RMSNorm, RoPE, attention, SiLU, softmax, CDF-24,
 or online 1..4-gram confidence skipping.

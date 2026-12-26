@@ -12,7 +12,7 @@
 #* Created By : Yaay Nands
 #_._._._._._._._._._._._._._._._._._._._._.#
 
-# CONSTRAINTS.md — `pocketlib` / `.nlib` (v1.0)
+# CONSTRAINTS.md — `shardstow` / `.nlib` (v1.0)
 
 `spec_v1.md` is authoritative. This file records non-negotiable engineering constraints derived from D1–D7 and the build/runtime boundaries.
 
@@ -32,9 +32,9 @@
 ## 3. Platform, I/O & Memory Constraints
 - **Targets (D7):** Linux `x86_64` and Android `aarch64` first (CLI/Termux + thin FFI seam). No Windows packaging or GUI installer in v1.
 - **No mandatory `mmap`:** Use explicit `Seek + Read` (`pread`) abstractions so Android SAF/OTG file descriptors work without rewrites.
-- **No GPU/CUDA in reader crates:** `pocketlib-core`, `pocketlib-codecs`, `pocketlib-usb`, and `pocketlib-ffi` must stay CPU-only/pure-Rust (or portable C/SIMD). GPU/Triton/Python lives strictly in `encoder/` and `bench/`.
+- **No GPU/CUDA in reader crates:** `shardstow-core`, `shardstow-codecs`, `shardstow-usb`, and `shardstow-ffi` must stay CPU-only/pure-Rust (or portable C/SIMD). GPU/Triton/Python lives strictly in `encoder/` and `bench/`.
 - **Single-book checkout focus (D5):** Prioritize fast search, streaming chapter preview, and clean `.md`/`.epub` export over building a custom annotation/highlighting UI.
 
 ## 4. Process & Verification Constraints
-- **Gate order:** Complete Gate 0 (`bench/` harness) and Gate 1 (`pocketlib-core` + tests) before `encoder/` neural training/pruning.
+- **Gate order:** Complete Gate 0 (`bench/` harness) and Gate 1 (`shardstow-core` + tests) before `encoder/` neural training/pruning.
 - **Required tests before Checkpoint B:** 50-edit/chapter round-trip check, 1-byte CRC32 corruption rejection test, and `MockSlowCodec` streaming test.

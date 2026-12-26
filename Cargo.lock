@@ -801,74 +801,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
-name = "pocketlib-codecs"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "cc",
- "futures-util",
- "pocketlib-core",
- "zstd",
-]
-
-[[package]]
-name = "pocketlib-core"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "crc32fast",
- "futures-core",
- "futures-util",
- "pocketlib-core",
- "redb",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 2.0.24",
- "tokio",
- "zip",
-]
-
-[[package]]
-name = "pocketlib-ffi"
-version = "0.1.0"
-dependencies = [
- "futures-util",
- "jni",
- "pocketlib-codecs",
- "pocketlib-core",
- "serde_json",
- "uniffi",
-]
-
-[[package]]
-name = "pocketlib-server"
-version = "0.1.0"
-dependencies = [
- "clap",
- "pocketlib-codecs",
- "pocketlib-core",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "pocketlib-usb"
-version = "0.1.0"
-dependencies = [
- "axum",
- "bytes",
- "clap",
- "futures-util",
- "pocketlib-codecs",
- "pocketlib-core",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1034,6 +966,74 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "digest",
+]
+
+[[package]]
+name = "shardstow-codecs"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "cc",
+ "futures-util",
+ "shardstow-core",
+ "zstd",
+]
+
+[[package]]
+name = "shardstow-core"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "crc32fast",
+ "futures-core",
+ "futures-util",
+ "redb",
+ "serde",
+ "serde_json",
+ "sha2",
+ "shardstow-core",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "zip",
+]
+
+[[package]]
+name = "shardstow-ffi"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "jni",
+ "serde_json",
+ "shardstow-codecs",
+ "shardstow-core",
+ "uniffi",
+]
+
+[[package]]
+name = "shardstow-server"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "serde",
+ "serde_json",
+ "shardstow-codecs",
+ "shardstow-core",
+]
+
+[[package]]
+name = "shardstow-usb"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "clap",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "shardstow-codecs",
+ "shardstow-core",
+ "tokio",
 ]
 
 [[package]]

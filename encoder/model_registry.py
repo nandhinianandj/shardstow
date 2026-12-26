@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lightweight metadata-only model versioning & benchmark registry for pocketlib.
+"""Lightweight metadata-only model versioning & benchmark registry for shardstow.
 
 Binary weights remain gitignored under `encoder/artifacts/`.
 `encoder/models_registry.json` is the single source of truth; `encoder/MODEL_RESULTS.md`
@@ -39,7 +39,7 @@ def load_registry(path: Path = DEFAULT_REGISTRY) -> dict[str, Any]:
     if path.exists():
         return json.loads(path.read_text("utf-8"))
     return {
-        "schema": "pocketlib-model-registry-v1",
+        "schema": "shardstow-model-registry-v1",
         "notes": "Metadata-only model versioning and benchmark log. Binary weights stay gitignored under encoder/artifacts/.",
         "baselines_1mb_50ch": {},
         "models": [],
@@ -258,7 +258,7 @@ def render_results_md(registry_path: Path = DEFAULT_REGISTRY, out_path: Path = D
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="pocketlib metadata-only model registry")
+    ap = argparse.ArgumentParser(description="shardstow metadata-only model registry")
     ap.add_argument("--registry", type=Path, default=DEFAULT_REGISTRY)
     ap.add_argument("--list", action="store_true", help="Print compact model table")
     ap.add_argument("--check", action="store_true", help="Verify local artifacts match pinned manifest_id + sha256")

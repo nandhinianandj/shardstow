@@ -26,7 +26,7 @@ from typing import Any
 TARGET_BYTES = 100_000_000
 CHAPTER_LEN = 20_480
 NUM_CHAPTERS = 20
-USER_AGENT = "pocketlib-gate0-bench/0.1 (research compression benchmark)"
+USER_AGENT = "shardstow-gate0-bench/0.1 (research compression benchmark)"
 
 # Curated large public-domain English Project Gutenberg works (novels, history, essays, science)
 GUTENBERG_IDS: list[int] = [

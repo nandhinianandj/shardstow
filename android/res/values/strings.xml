@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">pocketlib</string>
+    <string name="app_name">ShardStow</string>
     <string name="app_subtitle">Offline .nlib Vault Reader &amp; Checkout</string>
     <string name="status_no_vault">No vault loaded. Load the bundled demo or import a vault folder.</string>
     <string name="status_vault_loaded">%1$d book(s) · Codecs: %2$s · %3$d ms</string>

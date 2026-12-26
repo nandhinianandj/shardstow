@@ -436,7 +436,7 @@ def _write_manifest(
     vocab_bytes = (out_dir / "vocab_bytes.bin").read_bytes()
     vocab_sha = hashlib.sha256(vocab_bytes).hexdigest()
     manifest: dict[str, Any] = {
-        "schema": "pocketlib-model-manifest-v1",
+        "schema": "shardstow-model-manifest-v1",
         "codec_id": 3,
         "codec_name": "ilogs-qwen3-plm2-i16res-cdf24" if cfg.version == 2 else "ilogs-qwen3-plm1-cdf24",
         "params": n_params,

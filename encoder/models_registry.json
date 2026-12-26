@@ -1,5 +1,5 @@
 {
-  "schema": "pocketlib-model-registry-v1",
+  "schema": "shardstow-model-registry-v1",
   "notes": "Metadata-only model versioning and benchmark log. Binary weights stay gitignored under encoder/artifacts/.",
   "baselines_1mb_50ch": {
     "eval_set": "5 books x 10 x 20 KiB independent frames (1,023,998 B raw), offsets >= 50 MB in gutenberg_100mb.txt (B1), messy_100mb.md (B2), syncthing_100mb.md (B3@50M, B4@80M, B5@95M)",

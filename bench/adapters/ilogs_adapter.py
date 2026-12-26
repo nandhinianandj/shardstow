@@ -88,7 +88,7 @@ def bench_ilogs(
 
             raw = Path({str(corpus_path)!r}).read_bytes()[:{sample_bytes}]
             t_load = time.perf_counter()
-            _ = ilogs.compress(b"Warmup prose for pocketlib Gate 0 benchmark. " * 20)
+            _ = ilogs.compress(b"Warmup prose for shardstow Gate 0 benchmark. " * 20)
             load_sec = time.perf_counter() - t_load
 
             torch.cuda.reset_peak_memory_stats()
@@ -151,7 +151,7 @@ def bench_ilogs(
                     model_bytes += p.stat().st_size
 
         # Warm load (compiles cpu_kern.c and runs cached selfcheck once)
-        _ = ilogs.compress(b"Warmup prose for pocketlib Gate 0 CPU benchmark. " * 20)
+        _ = ilogs.compress(b"Warmup prose for shardstow Gate 0 CPU benchmark. " * 20)
 
         chapters = {json.dumps(chapters[:max_decode_chapters])}
         ch_raw_tot = 0

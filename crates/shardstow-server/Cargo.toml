@@ -1,0 +1,21 @@
+[package]
+name = "shardstow-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Optional server-dual profile hooks sharing shardstow-core (zero external DB daemon)"
+
+[features]
+default = ["server-dual", "zstd-dict"]
+server-dual = []
+zstd-dict = ["shardstow-codecs/zstd-dict"]
+codec-fot = ["shardstow-codecs/codec-fot"]
+codec-ilogs = ["shardstow-codecs/codec-ilogs"]
+codec-nacrith = ["shardstow-codecs/codec-nacrith"]
+
+[dependencies]
+clap.workspace = true
+shardstow-codecs = { workspace = true, default-features = false }
+shardstow-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true

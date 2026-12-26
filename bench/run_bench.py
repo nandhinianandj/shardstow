@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gate 0 reproducible benchmark orchestrator for pocketlib / .nlib.
+"""Gate 0 reproducible benchmark orchestrator for shardstow / .nlib.
 
 Outputs:
   bench/results/env.json
@@ -118,7 +118,7 @@ def enrich_row(corpus: str, row: dict[str, Any]) -> dict[str, Any]:
 
 def write_summary(results_dir: Path, env: dict[str, Any], rows: list[dict[str, Any]]) -> None:
     lines = [
-        "# Gate 0 Benchmark Results — pocketlib / `.nlib`",
+        "# Gate 0 Benchmark Results — shardstow / `.nlib`",
         "",
         f"- **Timestamp (UTC):** {env['timestamp_utc']}",
         f"- **CPU:** {env['cpu_model']} ({env['cpu_threads']} threads)",

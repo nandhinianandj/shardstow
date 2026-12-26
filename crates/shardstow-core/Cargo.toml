@@ -1,0 +1,27 @@
+[package]
+name = "shardstow-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust .nlib frame format, ColdCodec trait, Seek+Read vault, redb metadata catalog, CRC32 tee-streamer, and .md/.epub exporter"
+
+[features]
+default = []
+test-util = []
+
+[dependencies]
+bytes.workspace = true
+crc32fast.workspace = true
+futures-core.workspace = true
+futures-util.workspace = true
+redb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+shardstow-core = { path = ".", features = ["test-util"] }
+tokio = { version = "1", features = ["rt", "macros"] }
+tempfile = "3"

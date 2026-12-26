@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/pocketlib-core",
-    "crates/pocketlib-codecs",
-    "crates/pocketlib-usb",
-    "crates/pocketlib-server",
-    "crates/pocketlib-ffi",
+    "crates/shardstow-core",
+    "crates/shardstow-codecs",
+    "crates/shardstow-usb",
+    "crates/shardstow-server",
+    "crates/shardstow-ffi",
 ]
 
 [workspace.package]
@@ -29,5 +29,5 @@ axum = "0.8"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 zstd = "0.13"
 
-pocketlib-core = { path = "crates/pocketlib-core" }
-pocketlib-codecs = { path = "crates/pocketlib-codecs", default-features = false }
+shardstow-core = { path = "crates/shardstow-core" }
+shardstow-codecs = { path = "crates/shardstow-codecs", default-features = false }

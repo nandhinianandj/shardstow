@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Authoritative specification: `pocketlib_technical_specification_v1_0.md` (with engineering constraints in `CONSTRAINTS.md`).
+Authoritative specification: `shardstow_technical_specification_v1_0.md` (with engineering constraints in `CONSTRAINTS.md`).
 
 ## Agent skills
 

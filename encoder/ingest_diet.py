@@ -294,7 +294,7 @@ def _iter_inputs(root: Path) -> Iterable[Path]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="pocketlib offline ingest diet -> canonical Markdown chapters.jsonl")
+    ap = argparse.ArgumentParser(description="shardstow offline ingest diet -> canonical Markdown chapters.jsonl")
     ap.add_argument("--input", type=Path, required=True, help="File or directory of EPUB/PDF/TXT/MD")
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--target-chapter-bytes", type=int, default=TARGET_CHAPTER_BYTES)

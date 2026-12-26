@@ -1,0 +1,25 @@
+[package]
+name = "shardstow-usb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Max-compression CLI and local HTTP chapter streamer for Linux x86_64 and Android aarch64 (no librarian mode)"
+
+[features]
+default = ["usb-maxcomp", "zstd-dict"]
+usb-maxcomp = []
+zstd-dict = ["shardstow-codecs/zstd-dict"]
+codec-fot = ["shardstow-codecs/codec-fot"]
+codec-ilogs = ["shardstow-codecs/codec-ilogs"]
+codec-nacrith = ["shardstow-codecs/codec-nacrith"]
+
+[dependencies]
+axum.workspace = true
+bytes.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+shardstow-codecs = { workspace = true, default-features = false }
+shardstow-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

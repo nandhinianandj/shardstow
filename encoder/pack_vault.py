@@ -122,8 +122,9 @@ def main() -> int:
     ap.add_argument("--fot-bin", type=Path, default=DEFAULT_FOT_BIN)
     ap.add_argument("--fot-vocab", type=Path, default=DEFAULT_FOT_VOCAB)
     ap.add_argument("--fot-table", type=Path, default=DEFAULT_FOT_TABLE)
-    ap.add_argument("--batch-chunks", type=int, default=8, help="GPU chunk batch size for batched PLM1 packing")
+    ap.add_argument("--batch-chunks", type=int, default=8, help="GPU chunk batch size for batched PLM1/PLM2 packing")
     ap.add_argument("--cdf-workers", type=int, default=8, help="CPU threads for C11 fast_cdf arithmetic coding")
+    ap.add_argument("--zstd-gate-bpb", type=float, default=0.0, help="Only test zstd-dict/fot fallback if PLM bpb > gate (0 = always test)")
     ap.add_argument("--legacy-pack", action="store_true", help="Use single-chunk pure-Python reference packer")
     args = ap.parse_args()
 
@@ -191,11 +192,13 @@ def main() -> int:
 
         def pick_best(b: bytes, plm_payload: bytes) -> tuple[int, int, bytes]:
             best_cid, best_mid, best_payload = 3, plm_manifest_id, plm_payload
-            if zstd_cctx is not None:
+            plm_bpb = (len(plm_payload) * 8.0) / max(1, len(b))
+            check_fallback = (args.zstd_gate_bpb <= 0.0) or (plm_bpb > args.zstd_gate_bpb)
+            if check_fallback and zstd_cctx is not None:
                 z_payload = zstd_cctx.compress(b)
                 if len(z_payload) <= len(best_payload):
                     best_cid, best_mid, best_payload = 1, zstd_manifest_id, z_payload
-            if fot_encode is not None:
+            if check_fallback and fot_encode is not None:
                 f_payload = fot_encode(b)
                 if len(f_payload) < len(best_payload):
                     best_cid, best_mid, best_payload = 2, fot_manifest_id, f_payload

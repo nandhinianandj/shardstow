@@ -41,13 +41,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for ch in seed.chapters {
             by_book.entry(ch.book_id).or_default().push(ch);
         }
-        let mut book_count = 0usize;
+        let mut batch = Vec::with_capacity(seed.books.len());
         for book in seed.books {
             let mut chs = by_book.remove(&book.id).unwrap_or_default();
             chs.sort_by_key(|c| c.chapter_index);
-            catalog.insert_book_with_chapters(&book, &chs)?;
-            book_count += 1;
+            batch.push((book, chs));
         }
+        let book_count = batch.len();
+        catalog.insert_books_batch(&batch)?;
         println!("ingested_books: {book_count}");
         println!("catalog: {}", catalog_path.display());
         return Ok(());

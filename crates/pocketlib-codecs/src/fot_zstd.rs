@@ -1,8 +1,8 @@
 use std::ffi::CString;
 use std::io::{Cursor, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use futures_util::stream;
@@ -473,11 +473,21 @@ fn validate_fot1_stream(data: &[u8], assets: &FotAssets, expected_len: u32) -> R
     Ok(())
 }
 
+#[derive(Clone, Debug)]
+enum FotSource {
+    Unloaded,
+    Loaded(Arc<FotAssets>, u64),
+    Lazy {
+        dir: PathBuf,
+        cell: Arc<OnceLock<Result<(Arc<FotAssets>, u64), String>>>,
+    },
+}
+
 /// In-process `avocardio/fot` (Frequency-Ordered Tokenization) + bundled `zstd` codec (`codec_id = 2`).
+/// Lazy-loads `cl100k_base.{vocab,table}` on first use so metadata commands stay instant.
 #[derive(Clone, Debug)]
 pub struct FotZstdCodec {
-    assets: Option<Arc<FotAssets>>,
-    manifest_id: u64,
+    source: FotSource,
     zstd_level: i32,
 }
 
@@ -490,26 +500,42 @@ impl Default for FotZstdCodec {
 impl FotZstdCodec {
     pub fn new_unloaded() -> Self {
         Self {
-            assets: None,
-            manifest_id: 0,
+            source: FotSource::Unloaded,
             zstd_level: 19,
         }
     }
 
     pub fn with_assets(assets: Arc<FotAssets>, manifest_id: u64, zstd_level: i32) -> Self {
         Self {
-            assets: Some(assets),
-            manifest_id,
+            source: FotSource::Loaded(assets, manifest_id),
             zstd_level,
         }
     }
 
-    pub fn is_loaded(&self) -> bool {
-        self.assets.is_some()
+    pub fn lazy_from_dir(dir: PathBuf, zstd_level: i32) -> Self {
+        Self {
+            source: FotSource::Lazy {
+                dir,
+                cell: Arc::new(OnceLock::new()),
+            },
+            zstd_level,
+        }
     }
 
-    pub fn manifest_id(&self) -> u64 {
-        self.manifest_id
+    fn resolve_assets(&self) -> Result<(Arc<FotAssets>, u64), CodecError> {
+        match &self.source {
+            FotSource::Unloaded => Err(CodecError::Decompress(
+                "FOT vocab/table assets not loaded".into(),
+            )),
+            FotSource::Loaded(a, mid) => Ok((Arc::clone(a), *mid)),
+            FotSource::Lazy { dir, cell } => {
+                let res = cell.get_or_init(|| FotAssets::from_dir(dir).map_err(|e| e.to_string()));
+                match res {
+                    Ok((a, mid)) => Ok((Arc::clone(a), *mid)),
+                    Err(e) => Err(CodecError::Decompress(e.clone())),
+                }
+            }
+        }
     }
 }
 
@@ -519,13 +545,12 @@ impl ColdCodec for FotZstdCodec {
     }
 
     fn pack(&self, input: &[u8], manifest_id: u64) -> Result<Bytes, CodecError> {
-        let assets = self
-            .assets
-            .as_ref()
-            .ok_or_else(|| CodecError::Compress("FOT vocab/table assets not loaded".into()))?;
-        if manifest_id != self.manifest_id {
+        let (assets, expected_mid) = self
+            .resolve_assets()
+            .map_err(|e| CodecError::Compress(e.to_string()))?;
+        if manifest_id != expected_mid {
             return Err(CodecError::ManifestMismatch {
-                expected: self.manifest_id,
+                expected: expected_mid,
                 actual: manifest_id,
             });
         }
@@ -566,16 +591,13 @@ impl ColdCodec for FotZstdCodec {
         manifest_id: u64,
         expected_len: u32,
     ) -> BoxStream<'static, Result<Bytes, CodecError>> {
-        let Some(assets) = self.assets.clone() else {
-            return Box::pin(stream::once(async {
-                Err(CodecError::Decompress(
-                    "FOT vocab/table assets not loaded".into(),
-                ))
-            }));
+        let (assets, expected_mid) = match self.resolve_assets() {
+            Ok(pair) => pair,
+            Err(err) => return Box::pin(stream::once(async move { Err(err) })),
         };
-        if manifest_id != self.manifest_id {
+        if manifest_id != expected_mid {
             let err = CodecError::ManifestMismatch {
-                expected: self.manifest_id,
+                expected: expected_mid,
                 actual: manifest_id,
             };
             return Box::pin(stream::once(async move { Err(err) }));

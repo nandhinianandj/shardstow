@@ -4,12 +4,12 @@
 //! Uses `dot_i8` (AVX2 on `x86_64`, NEON on `aarch64`, scalar fallback) and contiguous
 //! head-major INT8 KV caches (Decision D3, Spec v1.0 Section 5).
 
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use futures_util::stream;
-use pocketlib_core::{BoxStream, CodecError, CodecId, ColdCodec};
+use pocketlib_core::{manifest_id_from_bytes, BoxStream, CodecError, CodecId, ColdCodec};
 
 use crate::int_coder::{dot_i8, IntNgramSkip, OwnedIntArithDecoder, CDF_TOTAL};
 
@@ -730,40 +730,87 @@ impl PlmDecoderState {
     }
 }
 
+#[derive(Clone)]
+enum ModelSource {
+    Unloaded,
+    Loaded(Arc<PlmModel>, u64),
+    Lazy {
+        dir: PathBuf,
+        cell: Arc<OnceLock<Result<(Arc<PlmModel>, u64), String>>>,
+    },
+}
+
 /// Gate 2 deterministic integer `ilogs-qwen3` decoder (`codec_id = 3`).
-/// Zero CUDA/GPU deps; portable AVX2 / NEON / scalar via `dot_i8`.
-#[derive(Clone, Default)]
+/// Supports both `PLM1` (`int8` residual) and `PLM2` (`int16` residual).
+/// Lazy-loads `model.bin` on first decode so metadata commands (`search`/`info`) stay instant.
+#[derive(Clone)]
 pub struct IlogsIntCodec {
-    model: Option<(Arc<PlmModel>, u64)>,
+    source: ModelSource,
+}
+
+impl Default for IlogsIntCodec {
+    fn default() -> Self {
+        Self::new_unloaded()
+    }
 }
 
 impl IlogsIntCodec {
     pub fn new_unloaded() -> Self {
-        Self { model: None }
+        Self {
+            source: ModelSource::Unloaded,
+        }
     }
 
     pub fn with_model(model: Arc<PlmModel>, manifest_id: u64) -> Self {
         Self {
-            model: Some((model, manifest_id)),
+            source: ModelSource::Loaded(model, manifest_id),
         }
     }
 
-    /// Decode a `PLM1` frame payload synchronously, returning `(decoded_bytes, skipped_tokens)`.
+    pub fn lazy_from_dir(dir: PathBuf) -> Self {
+        Self {
+            source: ModelSource::Lazy {
+                dir,
+                cell: Arc::new(OnceLock::new()),
+            },
+        }
+    }
+
+    fn resolve_model(&self) -> Result<(Arc<PlmModel>, u64), CodecError> {
+        match &self.source {
+            ModelSource::Unloaded => Err(CodecError::NotImplemented(
+                "codec-ilogs requires loaded PLM1/PLM2 model.bin + vocab_bytes.bin",
+            )),
+            ModelSource::Loaded(m, id) => Ok((Arc::clone(m), *id)),
+            ModelSource::Lazy { dir, cell } => {
+                let res = cell.get_or_init(|| {
+                    let model = PlmModel::from_dir(dir).map_err(|e| e.to_string())?;
+                    let manifest_raw = std::fs::read(dir.join("model_manifest.json"))
+                        .map_err(|e| format!("failed to read model_manifest.json: {e}"))?;
+                    let mid = manifest_id_from_bytes(&manifest_raw);
+                    Ok((Arc::new(model), mid))
+                });
+                match res {
+                    Ok((m, id)) => Ok((Arc::clone(m), *id)),
+                    Err(e) => Err(CodecError::Decompress(e.clone())),
+                }
+            }
+        }
+    }
+
+    /// Decode a `PLM1`/`PLM2` frame payload synchronously, returning `(decoded_bytes, skipped_tokens)`.
     pub fn decode_payload_sync(&self, payload: &[u8], manifest_id: u64) -> Result<(Vec<u8>, usize), CodecError> {
-        let (model, expected_id) = self
-            .model
-            .as_ref()
-            .ok_or(CodecError::NotImplemented("codec-ilogs requires loaded PLM1 model.bin"))?;
-        if *expected_id != manifest_id {
+        let (model, expected_id) = self.resolve_model()?;
+        if expected_id != manifest_id {
             return Err(CodecError::ManifestMismatch {
-                expected: *expected_id,
+                expected: expected_id,
                 actual: manifest_id,
             });
         }
         if payload.len() < 4 {
-            return Err(CodecError::InvalidPayload("PLM1 frame payload < 4 bytes".into()));
+            return Err(CodecError::InvalidPayload("PLM frame payload < 4 bytes".into()));
         }
-        let mut st = PlmDecoderState::new(Arc::clone(model), Bytes::copy_from_slice(payload));
+        let mut st = PlmDecoderState::new(model, Bytes::copy_from_slice(payload));
         let n = st.n_tokens;
         let out = st.next_chunk(n).unwrap_or_default();
         Ok((out, st.skipped))
@@ -787,12 +834,9 @@ impl ColdCodec for IlogsIntCodec {
         manifest_id: u64,
         _expected_len: u32,
     ) -> BoxStream<'static, Result<Bytes, CodecError>> {
-        let Some((model, expected_id)) = self.model.clone() else {
-            return Box::pin(stream::once(async {
-                Err(CodecError::NotImplemented(
-                    "codec-ilogs requires loaded PLM1 model.bin + vocab_bytes.bin",
-                ))
-            }));
+        let (model, expected_id) = match self.resolve_model() {
+            Ok(pair) => pair,
+            Err(err) => return Box::pin(stream::once(async move { Err(err) })),
         };
         if expected_id != manifest_id {
             let err = CodecError::ManifestMismatch {
@@ -803,7 +847,7 @@ impl ColdCodec for IlogsIntCodec {
         }
         if payload.len() < 4 {
             return Box::pin(stream::once(async {
-                Err(CodecError::InvalidPayload("PLM1 frame payload < 4 bytes".into()))
+                Err(CodecError::InvalidPayload("PLM frame payload < 4 bytes".into()))
             }));
         }
 

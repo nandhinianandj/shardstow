@@ -472,7 +472,11 @@ def main() -> int:
     ap.add_argument("--train-bytes", type=int, default=20_000_000)
     ap.add_argument("--steps", type=int, default=600)
     ap.add_argument("--batch-size", type=int, default=16)
+    ap.add_argument("--grad-accum", type=int, default=1)
     ap.add_argument("--lr", type=float, default=1.5e-3)
+    ap.add_argument("--weight-decay", type=float, default=0.01)
+    ap.add_argument("--tok-train-bytes", type=int, default=10_000_000)
+    ap.add_argument("--val-interval", type=int, default=100)
     ap.add_argument("--skip-entropy-q16", type=int, default=65_536, help="1.0 bit in Q16")
     ap.add_argument("--reexport-from", type=Path, default=None, help="Re-export an existing model_fp.pt dir with calibrated INT8 PTQ")
     ap.add_argument("--plm-version", type=int, choices=[1, 2], default=1, help="PLM1 (i8 residual) or PLM2 (i16 residual)")
@@ -520,25 +524,38 @@ def main() -> int:
     print(f"[train] device={device} vocab={args.vocab_size} d={args.d_model} L={args.n_layers} steps={args.steps}")
 
     t0 = time.perf_counter()
-    tok = train_byte_bpe(args.corpus, args.vocab_size, min(args.train_bytes, 10_000_000), args.out_dir)
+    tok = train_byte_bpe(args.corpus, args.vocab_size, min(args.train_bytes, args.tok_train_bytes), args.out_dir)
     actual_vocab = tok.get_vocab_size()
     print(f"[train] Byte-BPE trained in {time.perf_counter() - t0:.1f}s (vocab={actual_vocab})")
 
-    # Tokenize in 32 KB chunks via multi-threaded encode_batch (avoids O(n^2) single-string stalls on messy PDFs)
+    # Stream-tokenize in 8 MB reads -> 32 KB chunks (bounded RAM even on multi-GB corpora).
     t_tok = time.perf_counter()
-    raw_train = args.corpus.read_bytes()[:args.train_bytes].decode("utf-8", errors="ignore")
-    chunks = [raw_train[i:i + 32768] for i in range(0, len(raw_train), 32768)]
-    encoded_all: list[int] = []
-    for batch_start in range(0, len(chunks), 256):
-        for enc in tok.encode_batch(chunks[batch_start:batch_start + 256]):
-            encoded_all.extend(enc.ids)
-    ids = np.array(encoded_all, dtype=np.int32)
-    del chunks, encoded_all
-    print(f"[train] Tokenized in {time.perf_counter() - t_tok:.1f}s")
+    id_dt = np.uint16 if actual_vocab <= 65535 else np.int32
+    id_chunks: list[np.ndarray] = []
+    bytes_read = 0
+    file_limit = min(args.train_bytes, args.corpus.stat().st_size)
+    with args.corpus.open("rb") as f:
+        while bytes_read < file_limit:
+            blk = f.read(min(8 * 1024 * 1024, file_limit - bytes_read))
+            if not blk:
+                break
+            bytes_read += len(blk)
+            txt = blk.decode("utf-8", errors="ignore")
+            pieces = [txt[i:i + 32768] for i in range(0, len(txt), 32768)]
+            flat: list[int] = []
+            for enc in tok.encode_batch(pieces):
+                flat.extend(enc.ids)
+            if flat:
+                id_chunks.append(np.asarray(flat, dtype=id_dt))
+    ids = np.concatenate(id_chunks) if id_chunks else np.empty(0, dtype=id_dt)
+    del id_chunks
+    print(f"[train] Tokenized {bytes_read / 1e6:.1f} MB in {time.perf_counter() - t_tok:.1f}s")
     split = int(len(ids) * 0.98)
-    train_ids = torch.from_numpy(ids[:split].astype(np.int64))
-    val_ids = torch.from_numpy(ids[split:].astype(np.int64))
-    print(f"[train] tokens: train={len(train_ids):,} val={len(val_ids):,} ({len(raw_train)/max(1,len(ids)):.2f} B/tok)")
+    # Keep token arrays compact in CPU RAM; cast sampled slices to int64 on the fly.
+    train_ids = ids[:split]
+    val_ids = ids[split:]
+    b_per_tok = bytes_read / max(1, len(ids))
+    print(f"[train] tokens: train={len(train_ids):,} val={len(val_ids):,} ({b_per_tok:.2f} B/tok, dtype={id_dt.__name__})")
 
     cfg = PlmConfig(
         vocab_size=actual_vocab,
@@ -558,46 +575,56 @@ def main() -> int:
     n_params = sum(p.numel() for p in model.parameters())
     print(f"[train] params={n_params / 1e6:.2f}M")
 
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     seq = cfg.max_seq_len
     bs = args.batch_size
+    grad_accum = max(1, args.grad_accum)
     amp_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
     t_start = time.perf_counter()
+    rng = np.random.default_rng(42)
 
-    def sample_batch(src: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        starts = torch.randint(0, len(src) - seq - 1, (bs,))
-        x = torch.stack([src[s:s + seq] for s in starts]).to(device)
-        y = torch.stack([src[s + 1:s + seq + 1] for s in starts]).to(device)
-        return x, y
+    def sample_batch(src: np.ndarray) -> tuple[torch.Tensor, torch.Tensor]:
+        starts = rng.integers(0, len(src) - seq - 1, size=bs)
+        x_np = np.stack([src[s:s + seq] for s in starts]).astype(np.int64, copy=False)
+        y_np = np.stack([src[s + 1:s + seq + 1] for s in starts]).astype(np.int64, copy=False)
+        return torch.from_numpy(x_np).to(device), torch.from_numpy(y_np).to(device)
 
     model.train()
     best_val_loss = float("inf")
     best_step = 0
     best_state_dict: dict[str, torch.Tensor] | None = None
     for step in range(1, args.steps + 1):
-        # Cosine LR decay
-        prog = step / args.steps
-        cur_lr = args.lr * (0.1 + 0.45 * (1.0 + math.cos(math.pi * prog)))
+        # Linear warmup (first 2%) + cosine LR decay
+        warmup = max(1, args.steps // 50)
+        if step <= warmup:
+            cur_lr = args.lr * (step / warmup)
+        else:
+            prog = (step - warmup) / max(1, args.steps - warmup)
+            cur_lr = args.lr * (0.1 + 0.45 * (1.0 + math.cos(math.pi * prog)))
         for pg in opt.param_groups:
             pg["lr"] = cur_lr
 
-        x, y = sample_batch(train_ids)
         opt.zero_grad(set_to_none=True)
-        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
-            logits = model(x)
-            loss = F.cross_entropy(logits.view(-1, actual_vocab), y.view(-1))
-        loss.backward()
+        loss_val = 0.0
+        for _ in range(grad_accum):
+            x, y = sample_batch(train_ids)
+            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
+                logits = model(x)
+                loss = F.cross_entropy(logits.view(-1, actual_vocab), y.view(-1)) / grad_accum
+            loss.backward()
+            loss_val += float(loss.item())
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
 
-        if step == 1 or step % 100 == 0 or step == args.steps:
+        if step == 1 or step % args.val_interval == 0 or step == args.steps:
             model.eval()
             with torch.no_grad():
                 vlosses = []
                 for _ in range(4):
                     vx, vy = sample_batch(val_ids)
-                    vlogits = model(vx)
-                    vlosses.append(F.cross_entropy(vlogits.view(-1, actual_vocab), vy.view(-1)).item())
+                    with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
+                        vlogits = model(vx)
+                        vlosses.append(F.cross_entropy(vlogits.view(-1, actual_vocab), vy.view(-1)).item())
                 vloss = sum(vlosses) / len(vlosses)
             if vloss < best_val_loss:
                 best_val_loss = vloss
@@ -605,10 +632,10 @@ def main() -> int:
                 best_state_dict = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
             model.train()
             bpt = vloss / math.log(2.0)
-            est_bpb = bpt / (len(raw_train) / len(ids))
+            est_bpb = bpt / b_per_tok
             mark = " *" if step == best_step else ""
             print(
-                f"  step {step:4d}/{args.steps} | train_loss={loss.item():.3f} | "
+                f"  step {step:5d}/{args.steps} | train_loss={loss_val:.3f} | "
                 f"val_loss={vloss:.3f} (~{est_bpb:.3f} bpb FP){mark} | elapsed={time.perf_counter() - t_start:.1f}s"
             )
 
@@ -619,9 +646,9 @@ def main() -> int:
     # Save float checkpoint for reproducibility / future QAT / re-export calibration
     torch.save({"cfg": cfg.__dict__, "state_dict": model.state_dict(), "best_step": best_step, "best_val_loss": best_val_loss}, args.out_dir / "model_fp.pt")
 
-    # Export calibrated exact deterministic PLM1 integer binary
+    # Export calibrated exact deterministic PLM1/PLM2 integer binary
     calib_x, _ = sample_batch(val_ids)
-    model_sha, model_bytes, export_cfg, calib_info = export_plm1_from_torch(model, cfg, calib_x[:4], args.out_dir)
+    model_sha, model_bytes, export_cfg, calib_info = export_plm1_from_torch(model, cfg, calib_x[:4].cpu(), args.out_dir)
     manifest_id = _write_manifest(
         args.out_dir, export_cfg, n_params, model_sha, model_bytes, calib_info,
         extra={"best_step": best_step, "best_val_loss": round(best_val_loss, 4)},

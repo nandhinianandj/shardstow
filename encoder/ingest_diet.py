@@ -16,6 +16,15 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Iterable
 
+from metadata import (
+    BookMetadata,
+    merge_metadata,
+    parse_epub_metadata_bytes,
+    parse_mobi_metadata_bytes,
+    parse_opf_bytes,
+    parse_pdf_metadata,
+)
+
 TARGET_CHAPTER_BYTES = 20_480  # ~4K-5K tokens of English prose (4K-8K token contract)
 
 
@@ -260,12 +269,27 @@ def _split_chapters(text: str, target_bytes: int) -> list[tuple[str, str]]:
     return chapters
 
 
+def _read_metadata(path: Path) -> BookMetadata:
+    ext = path.suffix.lower()
+    opf_sidecar = path.with_suffix(".opf")
+    sidecar = parse_opf_bytes(opf_sidecar.read_bytes()) if opf_sidecar.exists() else BookMetadata()
+    if ext == ".epub":
+        primary = parse_epub_metadata_bytes(path.read_bytes())
+    elif ext == ".mobi":
+        primary = parse_mobi_metadata_bytes(path.read_bytes())
+    elif ext == ".pdf":
+        primary = parse_pdf_metadata(path)
+    else:
+        primary = BookMetadata()
+    return merge_metadata(sidecar, primary, path.stem)
+
+
 def _iter_inputs(root: Path) -> Iterable[Path]:
     if root.is_file():
         yield root
     else:
         for p in sorted(root.rglob("*")):
-            if p.is_file() and p.suffix.lower() in {".md", ".txt", ".epub", ".pdf"}:
+            if p.is_file() and p.suffix.lower() in {".md", ".txt", ".epub", ".pdf", ".mobi"}:
                 yield p
 
 
@@ -305,7 +329,11 @@ def main() -> int:
                     break
 
             book_id += 1
-            title = path.stem.replace("_", " ").title()
+            meta = _read_metadata(path)
+            tags = ["ingested", path.suffix.lower().lstrip(".")]
+            for t in meta.tags:
+                if t not in tags:
+                    tags.append(t)
             chapters = _split_chapters(md, args.target_chapter_bytes)
             kept_idx = 0
             for ch_title, ch_text in chapters:
@@ -321,10 +349,10 @@ def main() -> int:
 
                 rec = {
                     "book_id": book_id,
-                    "book_title": title,
-                    "author": "Unknown",
-                    "language": "en",
-                    "tags": ["ingested", path.suffix.lower().lstrip(".")],
+                    "book_title": meta.title,
+                    "author": meta.author,
+                    "language": meta.language,
+                    "tags": tags,
                     "chapter_index": kept_idx,
                     "chapter_title": ch_title,
                     "text": ch_text,

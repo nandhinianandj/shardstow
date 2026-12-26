@@ -47,37 +47,28 @@ pub fn build_registry_with_root(
 
     #[cfg(feature = "codec-fot")]
     {
-        let mut loaded = None;
-        if let Some(dir) = root {
-            if let Ok((assets, mid)) = fot_zstd::FotAssets::from_dir(dir) {
-                loaded = Some(fot_zstd::FotZstdCodec::with_assets(assets, mid, 19));
+        let codec = match root {
+            Some(dir) if dir.join("cl100k_base.vocab").exists() || dir.join("fot/cl100k_base.vocab").exists() => {
+                fot_zstd::FotZstdCodec::lazy_from_dir(dir.to_path_buf(), 19)
             }
-        }
-        reg.register(Arc::new(
-            loaded.unwrap_or_else(fot_zstd::FotZstdCodec::new_unloaded),
-        ));
+            _ => fot_zstd::FotZstdCodec::new_unloaded(),
+        };
+        reg.register(Arc::new(codec));
     }
 
     #[cfg(feature = "codec-ilogs")]
     {
-        let mut loaded = None;
-        if let Some(dir) = root {
-            let model_p = dir.join("model.bin");
-            let vocab_p = dir.join("vocab_bytes.bin");
-            let manifest_p = dir.join("model_manifest.json");
-            if model_p.exists() && vocab_p.exists() && manifest_p.exists() {
-                if let (Ok(model), Ok(manifest_raw)) = (
-                    ilogs_int::PlmModel::from_dir(dir),
-                    std::fs::read(&manifest_p),
-                ) {
-                    let mid = manifest_id_from_bytes(&manifest_raw);
-                    loaded = Some(ilogs_int::IlogsIntCodec::with_model(Arc::new(model), mid));
-                }
+        let codec = match root {
+            Some(dir)
+                if dir.join("model.bin").exists()
+                    && dir.join("vocab_bytes.bin").exists()
+                    && dir.join("model_manifest.json").exists() =>
+            {
+                ilogs_int::IlogsIntCodec::lazy_from_dir(dir.to_path_buf())
             }
-        }
-        reg.register(Arc::new(
-            loaded.unwrap_or_else(ilogs_int::IlogsIntCodec::new_unloaded),
-        ));
+            _ => ilogs_int::IlogsIntCodec::new_unloaded(),
+        };
+        reg.register(Arc::new(codec));
     }
     #[cfg(not(feature = "codec-ilogs"))]
     let _ = root;

@@ -474,6 +474,57 @@
         "book18_epub_13ch_v009": 31988,
         "book18_epub_13ch_v010_b4": 13957,
         "all_sha256_match": true
+      },
+      "eval_full_syncthing": {
+        "books": 5676,
+        "chapters": 172748,
+        "raw_mb": 3414.63,
+        "vault_mb": 626.99,
+        "zstd_only_mb": 1155.31,
+        "overhead_bytes": 49983435,
+        "hybrid_bpb_frames": 1.4689,
+        "hybrid_bpb_total": 1.586,
+        "zstd_bpb_frames": 2.7067,
+        "plm_only_bpb_frames": 1.4695,
+        "hybrid_split": {
+          "ilogs-qwen3": 172380,
+          "zstd-dict": 368
+        },
+        "skip_pct": 6.12,
+        "wall_sec": 6763.0,
+        "plm_wall_sec": 6066.3,
+        "plm_kbps": 549.7,
+        "wall_kbps": 493.1,
+        "peak_vram_mb": 357.2,
+        "ingest_sec": 431.3,
+        "dedup_skipped": 16757,
+        "mobi_bad": 5,
+        "pdf_ocr_flagged": 5,
+        "books_by_kind": {
+          "txt": 13,
+          "mobi": 4702,
+          "pdf": 238,
+          "epub": 723
+        },
+        "per_kind_bpb": {
+          "epub": 1.3657,
+          "mobi": 1.4844,
+          "pdf": 1.613,
+          "txt": 1.5428
+        },
+        "per_kind_zstd_bpb": {
+          "epub": 2.7002,
+          "mobi": 2.7059,
+          "pdf": 2.8259,
+          "txt": 2.7801
+        },
+        "per_kind_raw_mb": {
+          "epub": 497.02,
+          "mobi": 2868.57,
+          "pdf": 47.26,
+          "txt": 1.78
+        },
+        "note": "Trained on 955 unzipped books (551.8 MB) from the same syncthing/ebooks root (~16% in-distribution; 20 zero-overlap held-out books scored 1.4129 bpb)."
       }
     }
   ]

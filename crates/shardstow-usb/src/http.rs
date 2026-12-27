@@ -11,7 +11,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use bytes::Bytes;
 use shardstow_core::{
-    export_book_parallel_path, BookRecord, Catalog, ChapterCache, ChapterKey, CodecRegistry,
+    export_book_parallel_path_batched, default_export_tuning, BookRecord, Catalog, ChapterCache, ChapterKey, CodecRegistry,
     ExportFormat, MediaPack, VaultReader, VerifiedChapterStream,
 };
 use serde::Deserialize;
@@ -204,9 +204,10 @@ async fn export_handler(
     let export_dir = state.export_dir.clone();
 
     let export_res = tokio::task::spawn_blocking(move || {
+        let (batch, threads) = default_export_tuning();
         match media_path.as_deref() {
             Some(mp) => match File::open(mp).ok().and_then(|f| MediaPack::open(f).ok()) {
-                Some(mut pack) => export_book_parallel_path(
+                Some(mut pack) => export_book_parallel_path_batched(
                     &catalog,
                     &vault_path,
                     &registry,
@@ -214,9 +215,10 @@ async fn export_handler(
                     book_id,
                     format,
                     &export_dir,
-                    4,
+                    threads,
+                    batch,
                 ),
-                None => export_book_parallel_path::<Cursor<&'static [u8]>>(
+                None => export_book_parallel_path_batched::<Cursor<&'static [u8]>>(
                     &catalog,
                     &vault_path,
                     &registry,
@@ -224,10 +226,11 @@ async fn export_handler(
                     book_id,
                     format,
                     &export_dir,
-                    4,
+                    threads,
+                    batch,
                 ),
             },
-            None => export_book_parallel_path::<Cursor<&'static [u8]>>(
+            None => export_book_parallel_path_batched::<Cursor<&'static [u8]>>(
                 &catalog,
                 &vault_path,
                 &registry,
@@ -235,7 +238,8 @@ async fn export_handler(
                 book_id,
                 format,
                 &export_dir,
-                4,
+                threads,
+                batch,
             ),
         }
     })

@@ -2978,7 +2978,7 @@ mod tests {
     fn dot_i8_multi_simd_matches_scalar_bit_exact() {
         let len = 259usize;
         let out_rows = 7usize;
-        let xs_data: Vec<Vec<i8>> = (0..8)
+        let xs_data: Vec<Vec<i8>> = (0..16)
             .map(|b| {
                 if b == 3 {
                     vec![-128i8; len]
@@ -3000,7 +3000,7 @@ mod tests {
         let m: Vec<i64> = (0..out_rows).map(|r| 1024 + (r as i64) * 313).collect();
         let sh: Vec<u8> = (0..out_rows).map(|r| 10 + (r as u8 % 5)).collect();
 
-        for k in [1usize, 2, 3, 4, 5, 7, 8] {
+        for k in [1usize, 2, 3, 4, 5, 7, 8, 16] {
             let xs: Vec<&[i8]> = xs_data[..k].iter().map(|v| v.as_slice()).collect();
             let mut out_simd: Vec<Vec<i32>> = (0..k).map(|_| vec![0i32; out_rows]).collect();
             let mut out_scalar: Vec<Vec<i32>> = (0..k).map(|_| vec![0i32; out_rows]).collect();

@@ -82,8 +82,28 @@ where
     Ok(final_path)
 }
 
-/// Default cross-chapter decode batch size for DRAM-bandwidth-bound codecs (`PLM1`/`PLM2`).
+/// Default cross-chapter decode batch size for memory-constrained/mobile CPUs (`PLM1`/`PLM2`).
 pub const DEFAULT_DECODE_BATCH_SIZE: usize = 4;
+
+/// Hardware-aware `(batch_size, max_threads)` defaults for batched book export.
+/// - Mobile (`android` / `ios`): conservative `(4, min(4, n_cpus))` to keep KV-cache RAM (~4 MB)
+///   and thermal load bounded on big.LITTLE SoCs.
+/// - Desktop/server with >= 8 logical cores: `(16, 8)` (measured +46.6% on Ryzen 9 `book 4544`,
+///   ~16 MB KV cache for 41M `PLM2`).
+/// - Smaller desktops: `(4, min(4, n_cpus))`.
+pub fn default_export_tuning() -> (usize, usize) {
+    let n_cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1);
+    if cfg!(any(target_os = "android", target_os = "ios")) {
+        (DEFAULT_DECODE_BATCH_SIZE, n_cpus.min(4))
+    } else if n_cpus >= 8 {
+        (16, 8)
+    } else {
+        (DEFAULT_DECODE_BATCH_SIZE, n_cpus.min(4))
+    }
+}
 
 /// Parallel single-book checkout exporter for filesystem vaults (zero `mmap`, `std::thread::scope`).
 ///
@@ -110,7 +130,7 @@ pub fn export_book_parallel_path<M: Read + Seek>(
         format,
         out_dir,
         max_threads,
-        DEFAULT_DECODE_BATCH_SIZE,
+        default_export_tuning().0,
     )
 }
 
@@ -163,7 +183,7 @@ pub fn export_book_parallel_shared<M: Read + Seek>(
         format,
         out_dir,
         max_threads,
-        DEFAULT_DECODE_BATCH_SIZE,
+        default_export_tuning().0,
     )
 }
 

@@ -15,9 +15,9 @@ use std::task::{Context, Poll, Waker};
 use futures_util::Stream;
 use shardstow_codecs::{build_registry_from_files, build_registry_with_root};
 use shardstow_core::{
-    export_book_parallel_shared_batched_with_progress, Catalog, ChapterCache, ChapterKey,
-    CodecRegistry, ExportFormat, ExportProgress, MediaPack, SharedVaultReader,
-    VerifiedChapterStream, DEFAULT_DECODE_BATCH_SIZE,
+    default_export_tuning, export_book_parallel_shared_batched_with_progress, Catalog,
+    ChapterCache, ChapterKey, CodecRegistry, ExportFormat, ExportProgress, MediaPack,
+    SharedVaultReader, VerifiedChapterStream,
 };
 
 static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
@@ -328,6 +328,7 @@ impl ShardstowHandle {
             "epub" => ExportFormat::Epub,
             other => return Err(format!("unsupported export format: {other}")),
         };
+        let (batch, threads) = default_export_tuning();
         let res = match (&self.vault, &self.media) {
             (VaultSource::RootDir(root), MediaSource::Path(media_path)) => {
                 let vault = SharedVaultReader::open_path(&root.join("vault.nlib"))
@@ -342,8 +343,8 @@ impl ShardstowHandle {
                     book_id,
                     format,
                     out_dir.as_ref(),
-                    4,
-                    DEFAULT_DECODE_BATCH_SIZE,
+                    threads,
+                    batch,
                     &mut on_progress,
                 )
             }
@@ -358,8 +359,8 @@ impl ShardstowHandle {
                     book_id,
                     format,
                     out_dir.as_ref(),
-                    4,
-                    DEFAULT_DECODE_BATCH_SIZE,
+                    threads,
+                    batch,
                     &mut on_progress,
                 )
             }
@@ -373,8 +374,8 @@ impl ShardstowHandle {
                     book_id,
                     format,
                     out_dir.as_ref(),
-                    4,
-                    DEFAULT_DECODE_BATCH_SIZE,
+                    threads,
+                    batch,
                     &mut on_progress,
                 )
             }
@@ -387,8 +388,8 @@ impl ShardstowHandle {
                     book_id,
                     format,
                     out_dir.as_ref(),
-                    4,
-                    DEFAULT_DECODE_BATCH_SIZE,
+                    threads,
+                    batch,
                     &mut on_progress,
                 )
             }

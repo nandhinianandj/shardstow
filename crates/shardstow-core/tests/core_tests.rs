@@ -446,7 +446,7 @@ impl ColdCodec for BatchSpyCodec {
         batch_size: usize,
         _max_threads: usize,
     ) -> Option<Vec<Result<Bytes, shardstow_core::CodecError>>> {
-        assert_eq!(batch_size, 4);
+        assert_eq!(batch_size, shardstow_core::default_export_tuning().0);
         self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(items.iter().map(|(p, _)| Ok(p.clone())).collect())
     }

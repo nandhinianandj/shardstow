@@ -10,8 +10,8 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand};
 use shardstow_codecs::build_registry_with_root;
 use shardstow_core::{
-    collect_verified_bytes, export_book_parallel_path, Catalog, ChapterCache, ExportFormat,
-    MediaPack, VaultReader, VerifiedChapterStream,
+    collect_verified_bytes, default_export_tuning, export_book_parallel_path_batched, Catalog,
+    ChapterCache, ExportFormat, MediaPack, VaultReader, VerifiedChapterStream,
 };
 use tokio::sync::Mutex;
 
@@ -45,6 +45,12 @@ enum Command {
         fmt: String,
         #[arg(short, long, default_value = "./out")]
         out: PathBuf,
+        /// Override cross-chapter decode batch size (default: hardware-aware)
+        #[arg(long)]
+        batch: Option<usize>,
+        /// Override worker thread count (default: hardware-aware)
+        #[arg(long)]
+        threads: Option<usize>,
     },
     /// Start minimal local HTTP chapter streamer & previewer
     Serve {
@@ -105,20 +111,47 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             println!("verified_frames: {checked}");
         }
-        Command::Export { book_id, fmt, out } => {
+        Command::Export {
+            book_id,
+            fmt,
+            out,
+            batch,
+            threads,
+        } => {
             let format = match fmt.to_ascii_lowercase().as_str() {
                 "md" | "markdown" => ExportFormat::Markdown,
                 "epub" => ExportFormat::Epub,
                 other => return Err(format!("unsupported format: {other} (use md or epub)").into()),
             };
+            let (def_batch, def_threads) = default_export_tuning();
+            let eff_batch = batch.unwrap_or(def_batch).max(1);
+            let eff_threads = threads.unwrap_or(def_threads).max(1);
             let path = match media_opt.as_deref() {
                 Some(mp) => {
                     let mut pack = MediaPack::open(File::open(mp)?)?;
-                    export_book_parallel_path(&catalog, &vault_path, &registry, Some(&mut pack), book_id, format, &out, 4)?
+                    export_book_parallel_path_batched(
+                        &catalog,
+                        &vault_path,
+                        &registry,
+                        Some(&mut pack),
+                        book_id,
+                        format,
+                        &out,
+                        eff_threads,
+                        eff_batch,
+                    )?
                 }
-                None => {
-                    export_book_parallel_path::<Cursor<&'static [u8]>>(&catalog, &vault_path, &registry, None, book_id, format, &out, 4)?
-                }
+                None => export_book_parallel_path_batched::<Cursor<&'static [u8]>>(
+                    &catalog,
+                    &vault_path,
+                    &registry,
+                    None,
+                    book_id,
+                    format,
+                    &out,
+                    eff_threads,
+                    eff_batch,
+                )?,
             };
             println!("{}", path.display());
         }

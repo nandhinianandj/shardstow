@@ -148,3 +148,90 @@ fn multi_model_routes_by_manifest_id_and_rejects_unknown() {
     assert_eq!(sha256_hex(&all2), EXPECTED_SHA256);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn multi_model_lazy_fds_route_by_manifest_id_and_reject_unknown() {
+    use shardstow_core::manifest_id_from_bytes;
+    use std::fs::File;
+
+    let m1_bytes = include_bytes!("golden/plm1_model.bin");
+    let v1_bytes = include_bytes!("golden/plm1_vocab.bin");
+    let f1 = parse_frames(include_bytes!("golden/plm1_frames.bin"));
+    let m2_bytes = include_bytes!("golden/plm2_model.bin");
+    let v2_bytes = include_bytes!("golden/plm2_vocab.bin");
+    let f2 = parse_frames(include_bytes!("golden/plm2_frames.bin"));
+
+    let tmp = std::env::temp_dir().join(format!("shardstow_multifd_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let d1 = tmp.join("plm1");
+    let d2 = tmp.join("plm2");
+    std::fs::create_dir_all(&d1).unwrap();
+    std::fs::create_dir_all(&d2).unwrap();
+    let man1 = br#"{"name":"plm1-fd-golden"}"#;
+    let man2 = br#"{"name":"plm2-fd-golden"}"#;
+    std::fs::write(d1.join("model.bin"), m1_bytes).unwrap();
+    std::fs::write(d1.join("vocab_bytes.bin"), v1_bytes).unwrap();
+    std::fs::write(d1.join("model_manifest.json"), man1).unwrap();
+    std::fs::write(d2.join("model.bin"), m2_bytes).unwrap();
+    std::fs::write(d2.join("vocab_bytes.bin"), v2_bytes).unwrap();
+    std::fs::write(d2.join("model_manifest.json"), man2).unwrap();
+
+    let open_triple = |dir: &std::path::Path| -> (File, File, File) {
+        (
+            File::open(dir.join("model.bin")).unwrap(),
+            File::open(dir.join("vocab_bytes.bin")).unwrap(),
+            File::open(dir.join("model_manifest.json")).unwrap(),
+        )
+    };
+
+    let lid1 = manifest_id_from_bytes(man1);
+    let lid2 = manifest_id_from_bytes(man2);
+    let mut expected_ids = vec![lid1, lid2];
+    expected_ids.sort_unstable();
+
+    // Case 1: root + extra (plus a duplicate of plm1 to confirm clean drop/dedup).
+    let lazy_root = IlogsIntCodec::lazy_from_fds_with_extras(
+        Some(open_triple(&d1)),
+        vec![open_triple(&d2), open_triple(&d1)],
+    );
+    assert_eq!(lazy_root.registered_manifest_ids(), expected_ids);
+    for (label, id, items) in [("plm1", lid1, &f1), ("plm2", lid2, &f2)] {
+        let mut all = Vec::new();
+        for (p, _) in items {
+            all.extend_from_slice(&lazy_root.decode_payload_sync(p, id).unwrap().0);
+        }
+        assert_eq!(sha256_hex(&all), EXPECTED_SHA256, "{label} root+extra fd single");
+        let batch = lazy_root.decode_batch_sync(items, id, 4, 2);
+        let mut ball = Vec::new();
+        for r in batch {
+            ball.extend_from_slice(&r.unwrap().0);
+        }
+        assert_eq!(sha256_hex(&ball), EXPECTED_SHA256, "{label} root+extra fd batch");
+    }
+    let err = lazy_root
+        .decode_payload_sync(&f1[0].0, 0xDEAD_BEEF_CAFE_BABEu64)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("0xdeadbeefcafebabe"), "unexpected error: {err}");
+
+    // Case 2: root=None, all models in extras (models/ only vault).
+    let lazy_extras_only =
+        IlogsIntCodec::lazy_from_fds_with_extras(None, vec![open_triple(&d1), open_triple(&d2)]);
+    assert_eq!(lazy_extras_only.registered_manifest_ids(), expected_ids);
+    let mut all2 = Vec::new();
+    for (p, _) in &f2 {
+        all2.extend_from_slice(&lazy_extras_only.decode_payload_sync(p, lid2).unwrap().0);
+    }
+    assert_eq!(sha256_hex(&all2), EXPECTED_SHA256);
+
+    // Case 3: single-model backward compatibility (lazy_from_fds_with_extras delegates to lazy_from_files).
+    let single = IlogsIntCodec::lazy_from_fds_with_extras(Some(open_triple(&d1)), Vec::new());
+    let mut single_all = Vec::new();
+    for (p, _) in &f1 {
+        single_all.extend_from_slice(&single.decode_payload_sync(p, lid1).unwrap().0);
+    }
+    assert_eq!(sha256_hex(&single_all), EXPECTED_SHA256);
+    assert!(single.decode_payload_sync(&f1[0].0, lid2).is_err());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

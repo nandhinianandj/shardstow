@@ -27,6 +27,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -183,19 +185,28 @@ public final class MainActivity extends Activity {
         io.execute(() -> {
             long t0 = SystemClock.elapsedRealtime();
             Map<String, Integer> fds = new HashMap<>();
+            List<Integer> extraPlmFds = new ArrayList<>();
             boolean handedToNative = false;
             try {
                 String treeDocId = DocumentsContract.getTreeDocumentId(treeUri);
                 Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, treeDocId);
+                String modelsDocId = null;
                 try (Cursor c = getContentResolver().query(
                         childrenUri,
-                        new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME},
+                        new String[]{
+                                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                                DocumentsContract.Document.COLUMN_MIME_TYPE
+                        },
                         null, null, null)) {
                     if (c != null) {
                         while (c.moveToNext()) {
                             String docId = c.getString(0);
                             String name = c.getString(1);
-                            if (isVaultFile(name) && !fds.containsKey(name)) {
+                            String mime = c.getString(2);
+                            if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime) && "models".equals(name)) {
+                                modelsDocId = docId;
+                            } else if (isVaultFile(name) && !fds.containsKey(name)) {
                                 Uri fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
                                 ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(fileUri, "r");
                                 if (pfd != null) {
@@ -205,6 +216,9 @@ public final class MainActivity extends Activity {
                         }
                     }
                 }
+                if (modelsDocId != null) {
+                    collectExtraModelFds(treeUri, modelsDocId, extraPlmFds);
+                }
                 if (!fds.containsKey("catalog.redb") || !fds.containsKey("vault.nlib")) {
                     throw new IOException(getString(R.string.err_vault_files_missing));
                 }
@@ -212,29 +226,52 @@ public final class MainActivity extends Activity {
                     NativeBridge.nativeClose(sVaultHandle);
                     sVaultHandle = 0;
                 }
+                int extraModelCount = extraPlmFds.size() / 3;
                 handedToNative = true;
-                long handle = NativeBridge.nativeOpenVaultFds(
-                        takeFd(fds, "catalog.redb"),
-                        takeFd(fds, "vault.nlib"),
-                        takeFd(fds, "zstd.dict"),
-                        takeFd(fds, "media.pack"),
-                        takeFd(fds, "model.bin"),
-                        takeFd(fds, "vocab_bytes.bin"),
-                        takeFd(fds, "model_manifest.json"),
-                        takeFd(fds, "cl100k_base.vocab"),
-                        takeFd(fds, "cl100k_base.table")
-                );
+                long handle;
+                if (extraModelCount == 0) {
+                    handle = NativeBridge.nativeOpenVaultFds(
+                            takeFd(fds, "catalog.redb"),
+                            takeFd(fds, "vault.nlib"),
+                            takeFd(fds, "zstd.dict"),
+                            takeFd(fds, "media.pack"),
+                            takeFd(fds, "model.bin"),
+                            takeFd(fds, "vocab_bytes.bin"),
+                            takeFd(fds, "model_manifest.json"),
+                            takeFd(fds, "cl100k_base.vocab"),
+                            takeFd(fds, "cl100k_base.table")
+                    );
+                } else {
+                    int[] extraArr = new int[extraPlmFds.size()];
+                    for (int i = 0; i < extraPlmFds.size(); i++) {
+                        extraArr[i] = extraPlmFds.get(i);
+                    }
+                    extraPlmFds.clear();
+                    handle = NativeBridge.nativeOpenVaultFdsMulti(
+                            takeFd(fds, "catalog.redb"),
+                            takeFd(fds, "vault.nlib"),
+                            takeFd(fds, "zstd.dict"),
+                            takeFd(fds, "media.pack"),
+                            takeFd(fds, "model.bin"),
+                            takeFd(fds, "vocab_bytes.bin"),
+                            takeFd(fds, "model_manifest.json"),
+                            extraArr,
+                            takeFd(fds, "cl100k_base.vocab"),
+                            takeFd(fds, "cl100k_base.table")
+                    );
+                }
                 if (handle == 0) {
                     throw new IOException(NativeBridge.nativeLastError());
                 }
                 sVaultHandle = handle;
                 String infoStr = NativeBridge.nativeInfoJson(handle);
                 long openMs = SystemClock.elapsedRealtime() - t0;
-                Log.i("shardstow", "Opened SAF vault zero-copy via detached fds in " + openMs + " ms: " + infoStr);
+                Log.i("shardstow", "Opened SAF vault zero-copy via detached fds (extraModels=" + extraModelCount + ") in " + openMs + " ms: " + infoStr);
                 showLoadedVault(infoStr, openMs);
             } catch (Exception e) {
                 if (!handedToNative) {
                     closeAllFds(fds);
+                    closeFdList(extraPlmFds);
                 }
                 runOnUiThread(() -> {
                     String msg = getString(R.string.err_import_failed, e.getMessage());
@@ -243,6 +280,105 @@ public final class MainActivity extends Activity {
                 });
             }
         });
+    }
+
+    private void collectExtraModelFds(Uri treeUri, String modelsDocId, List<Integer> extraPlmFds) {
+        List<String[]> subdirs = new ArrayList<>();
+        Uri modelsChildren = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, modelsDocId);
+        try (Cursor c = getContentResolver().query(
+                modelsChildren,
+                new String[]{
+                        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                        DocumentsContract.Document.COLUMN_MIME_TYPE
+                },
+                null, null, null)) {
+            if (c != null) {
+                while (c.moveToNext()) {
+                    String docId = c.getString(0);
+                    String name = c.getString(1);
+                    String mime = c.getString(2);
+                    if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime) && name != null) {
+                        subdirs.add(new String[]{name, docId});
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Log.w("shardstow", "Unable to list models/ directory: " + e.getMessage());
+            return;
+        }
+        Collections.sort(subdirs, Comparator.comparing(a -> a[0]));
+        for (String[] entry : subdirs) {
+            String subName = entry[0];
+            String subDocId = entry[1];
+            Map<String, String> assetDocIds = new HashMap<>();
+            Uri subChildren = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, subDocId);
+            try (Cursor sc = getContentResolver().query(
+                    subChildren,
+                    new String[]{
+                            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                            DocumentsContract.Document.COLUMN_DISPLAY_NAME
+                    },
+                    null, null, null)) {
+                if (sc != null) {
+                    while (sc.moveToNext()) {
+                        String docId = sc.getString(0);
+                        String name = sc.getString(1);
+                        if ("model.bin".equals(name) || "vocab_bytes.bin".equals(name) || "model_manifest.json".equals(name)) {
+                            assetDocIds.putIfAbsent(name, docId);
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                Log.w("shardstow", "Skipping unreadable models/" + subName + ": " + e.getMessage());
+                continue;
+            }
+            String mDoc = assetDocIds.get("model.bin");
+            String vDoc = assetDocIds.get("vocab_bytes.bin");
+            String manDoc = assetDocIds.get("model_manifest.json");
+            if (mDoc == null || vDoc == null || manDoc == null) {
+                continue;
+            }
+            int[] triple = {-1, -1, -1};
+            String[] docIds = {mDoc, vDoc, manDoc};
+            try {
+                for (int i = 0; i < 3; i++) {
+                    Uri fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docIds[i]);
+                    ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(fileUri, "r");
+                    if (pfd == null) {
+                        throw new IOException("null ParcelFileDescriptor for models/" + subName);
+                    }
+                    triple[i] = pfd.detachFd();
+                }
+                extraPlmFds.add(triple[0]);
+                extraPlmFds.add(triple[1]);
+                extraPlmFds.add(triple[2]);
+                Log.i("shardstow", "Attached SAF model dir models/" + subName);
+            } catch (Exception e) {
+                for (int fd : triple) {
+                    closeFdQuietly(fd);
+                }
+                Log.w("shardstow", "Skipping models/" + subName + " (open failed): " + e.getMessage());
+            }
+        }
+    }
+
+    private static void closeFdQuietly(int fd) {
+        if (fd >= 0) {
+            try {
+                ParcelFileDescriptor.adoptFd(fd).close();
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    private static void closeFdList(List<Integer> fds) {
+        for (Integer fd : fds) {
+            if (fd != null) {
+                closeFdQuietly(fd);
+            }
+        }
+        fds.clear();
     }
 
     private static int takeFd(Map<String, Integer> fds, String name) {

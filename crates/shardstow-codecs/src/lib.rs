@@ -76,6 +76,17 @@ pub fn build_registry_from_files(
     plm_files: Option<(std::fs::File, std::fs::File, std::fs::File)>,
     fot_files: Option<(std::fs::File, Option<std::fs::File>)>,
 ) -> CodecRegistry {
+    build_registry_from_files_with_extras(zstd_dictionary, plm_files, Vec::new(), fot_files)
+}
+
+/// Build a `CodecRegistry` from open `File` / Android SAF detached fds, optionally attaching
+/// extra PLM model triples discovered under `models/<name>/` (zero `mmap`, zero disk copies).
+pub fn build_registry_from_files_with_extras(
+    zstd_dictionary: Option<Vec<u8>>,
+    plm_files: Option<(std::fs::File, std::fs::File, std::fs::File)>,
+    extra_plm_files: Vec<(std::fs::File, std::fs::File, std::fs::File)>,
+    fot_files: Option<(std::fs::File, Option<std::fs::File>)>,
+) -> CodecRegistry {
     let mut reg = CodecRegistry::with_raw();
 
     #[cfg(feature = "zstd-dict")]
@@ -111,14 +122,11 @@ pub fn build_registry_from_files(
 
     #[cfg(feature = "codec-ilogs")]
     {
-        let codec = match plm_files {
-            Some((mf, vf, manf)) => ilogs_int::IlogsIntCodec::lazy_from_files(mf, vf, manf),
-            None => ilogs_int::IlogsIntCodec::new_unloaded(),
-        };
+        let codec = ilogs_int::IlogsIntCodec::lazy_from_fds_with_extras(plm_files, extra_plm_files);
         reg.register(Arc::new(codec));
     }
     #[cfg(not(feature = "codec-ilogs"))]
-    let _ = plm_files;
+    let _ = (plm_files, extra_plm_files);
 
     reg
 }

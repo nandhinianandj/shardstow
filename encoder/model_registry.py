@@ -246,7 +246,7 @@ def render_results_md(registry_path: Path = DEFAULT_REGISTRY, out_path: Path = D
         )
     for m in reg.get("models", []):
         eh = m.get("eval_20books_heldout")
-        if not eh:
+        if not eh or "baseline_cdf16_bpb_frames" not in eh:
             continue
         delta = eh["hybrid_bpb_frames"] - eh["baseline_cdf16_bpb_frames"]
         lines.extend([
@@ -453,6 +453,69 @@ def render_results_md(registry_path: Path = DEFAULT_REGISTRY, out_path: Path = D
                 "",
                 f"- Full inner-content SHA-256 across all 3 exports: `{mv['content_sha256']}`.",
             ])
+
+    for m in reg.get("models", []):
+        b5 = m.get("x86_64_book5_vs_41m")
+        if not b5:
+            continue
+        eh = m["eval_20books_heldout"]
+        tr = m.get("training", {})
+        cal = m.get("calibration", {})
+        ptq = m.get("eval_ptq_gap_heldout_books_16ch")
+        sm3 = m.get("three_model_smoke")
+        lines.extend([
+            "",
+            f"## 8. Fast Mobile Tier — `{m['id']}` (`PLM{m.get('plm_version', 2)}`, `CDF-24`, `head_dim={tr.get('head_dim', 64)}`)",
+            "",
+            f"- Manifest ID: `{m['manifest_id']}` · Params: `{m['params']/1e6:.2f}M` · `model.bin`: `{m['model_bytes']:,} B` (`{m['model_bytes']/1e6:.2f} MB`, **`2.60×` smaller** than `41M`) · `vocab=8192` (`{tr.get('bytes_per_token', 0):.2f} B/tok`).",
+            f"- Training / PTQ: `best_step={tr.get('best_step', '-')}`, `best_val_loss={tr.get('best_val_loss', 0):.4f}`, "
+            f"`calib_int8_nll={cal.get('calib_int8_nll', 0):.4f}`, `logit_shift={cal.get('logit_shift', '-')}`, "
+            f"`res_real_full_scale={cal.get('res_real_full_scale', 0):.3f}` (`res_scale={cal.get('res_scale', 0):.6f}`)"
+            + (f"; apples-to-apples PTQ gap (`{ptq['n_chunks']}` chunks): **`{ptq['gap_nats']:+.4f}` nats** (`fp={ptq['fp_nll']:.4f}`, `int8={ptq['int8_nll']:.4f}`)." if ptq else "."),
+            "",
+            "### 8a. 20-Book Zero-Overlap Held-Out vs `41M` & `v4-plm2`",
+            "",
+            "| Model | Params / Size | Eval Set | Frames bpb | Skip % | Notes |",
+            "| --- | ---: | --- | ---: | ---: | --- |",
+            f"| `plm-mixed-v6-41m-cal` | `40.90M / 49.74 MB` | 20 books (`471` ch, `8.85 MB`) | **`{eh['baseline_41m_bpb_frames']:.4f}`** | — | Full desktop tier |",
+            f"| **`{m['id']}`** | **`{m['params']/1e6:.2f}M / {m['model_bytes']/1e6:.2f} MB`** | 20 books (`471` ch, `8.85 MB`) | **`{eh['hybrid_bpb_frames']:.4f}`** | `{eh['skip_pct']:.2f}%` | `{eh['delta_vs_41m_bpb']:+.4f} bpb` vs `41M` (`{eh['hybrid_split']['plm']}/{eh['chapters']}` PLM2) |",
+            "| `plm-mixed-v4-plm2` | `15.73M / 19.15 MB` | 1 MB mixed (`50` ch, `v0.0.5`) | `1.7103` | — | Legacy `CDF-16` / smaller train corpus |",
+            "",
+            f"- {eh['note']}",
+            "",
+            f"### 8b. Ryzen 9 Export Timing — `41M` vs `15M` (`book {b5['book_id']}` *{b5['title']}*, `{b5['chapters']}` ch, `{b5['raw_bytes']:,} B` raw)",
+            "",
+            "| Setting | `v6-41m-cal` Time / RSS | `v6-15m-cal` Time / RSS | Speedup | SHA-256 |",
+            "| --- | ---: | ---: | ---: | --- |",
+            f"| `B=16, T=8` (desktop) | `{b5['results']['v6_41m_b16_t8']['sec']:.3f} s` / `{b5['results']['v6_41m_b16_t8']['peak_rss_mib']:.1f} MiB` | **`{b5['results']['v6_15m_b16_t8']['sec']:.3f} s`** / `{b5['results']['v6_15m_b16_t8']['peak_rss_mib']:.1f} MiB` | **`{b5['speedup_b16_t8']:.2f}×`** | exact |",
+            f"| `B=4, T=4` (mobile-equiv) | `{b5['results']['v6_41m_b4_t4']['sec']:.3f} s` / `{b5['results']['v6_41m_b4_t4']['peak_rss_mib']:.1f} MiB` | **`{b5['results']['v6_15m_b4_t4']['sec']:.3f} s`** / `{b5['results']['v6_15m_b4_t4']['peak_rss_mib']:.1f} MiB` | **`{b5['speedup_b4_t4']:.2f}×`** | exact |",
+            "",
+            f"- All 4 exports bit-exact `content_sha256`: `{b5['content_sha256']}`.",
+        ])
+        if sm3:
+            lines.extend([
+                "",
+                "### 8c. Three-Model Mixed Vault Smoke Test (`v6-41m` + `stem-v1-41m` + `v6-15m`)",
+                "",
+                "| Operation | Wall Time | Peak RSS | Result |",
+                "| --- | ---: | ---: | --- |",
+                f"| `export 1 --fmt epub` (`B=16, T=8`) | `{sm3['exports']['b16_t8']['sec']:.3f} s` | `{sm3['exports']['b16_t8']['peak_rss_mib']:.1f} MiB` | `sha256={sm3['content_sha256'][:16]}…` |",
+                f"| `export 1 --fmt epub` (`B=4, T=4`) | `{sm3['exports']['b4_t4']['sec']:.3f} s` | `{sm3['exports']['b4_t4']['peak_rss_mib']:.1f} MiB` | bit-exact match |",
+                f"| `verify` (`unpack_stream` + CRC32) | `{sm3['verify']['sec']:.3f} s` | `{sm3['verify']['peak_rss_mib']:.1f} MiB` | `verified_frames: {sm3['verify']['frames']}` |",
+            ])
+            ph3 = sm3.get("phone_exynos2100_saf")
+            if ph3:
+                lines.extend([
+                    "",
+                    f"- **Phone Exynos 2100 zero-copy SAF (`{ph3['device']}`):** "
+                    f"single-model back-compat open **`{ph3['single_model_backcompat_open_ms']} ms`** (`extraModels=0`, `{ph3['single_model_search_ms']} ms` search) · "
+                    f"3-model SAF open **`{ph3['multi_model_open_ms']} ms`** (`extraModels={ph3['multi_model_extra_models']}`, `{ph3['multi_model_search_ms']} ms` search) · "
+                    f"export `book 1` (`9` ch, `{ph3['export_book1_epub_bytes']:,} B` `.epub`) **`{ph3['export_book1_epub_ms']/1000:.2f} s`** "
+                    f"(`AP {ph3['thermal_ap_c']:.1f}°C / SKIN {ph3['thermal_skin_c']:.1f}°C / mStatus={ph3['thermal_status']}`) · "
+                    f"mem (3 models resident): `Native Heap {ph3['native_heap_3models_mib']:.1f} MiB` / `PSS {ph3['pss_3models_mib']:.1f} MiB` / `RSS {ph3['rss_3models_mib']:.1f} MiB` "
+                    f"(vs 1 model: `{ph3['native_heap_1model_mib']:.1f}` / `{ph3['pss_1model_mib']:.1f}` / `{ph3['rss_1model_mib']:.1f} MiB`) · "
+                    f"**bit-exact ARM64 ↔ x86_64 SHA-256** (`{ph3['inner_files']}` inner files, `{ph3['content_sha256']}`).",
+                ])
 
     lines.append("")
     out_path.write_text("\n".join(lines), encoding="utf-8")

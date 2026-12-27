@@ -31,6 +31,18 @@ public final class NativeBridge {
             int fotVocabFd,
             int fotTableFd
     );
+    public static native long nativeOpenVaultFdsMulti(
+            int catalogFd,
+            int vaultFd,
+            int zstdDictFd,
+            int mediaFd,
+            int modelFd,
+            int vocabFd,
+            int manifestFd,
+            int[] extraPlmFds,
+            int fotVocabFd,
+            int fotTableFd
+    );
     public static native String nativeLastError();
     public static native String nativeInfoJson(long handle);
     public static native String nativeSearchJson(long handle, String query, int limit);

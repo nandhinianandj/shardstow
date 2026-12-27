@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::task::{Context, Poll, Waker};
 
 use futures_util::Stream;
-use shardstow_codecs::{build_registry_from_files, build_registry_with_root};
+use shardstow_codecs::{build_registry_from_files_with_extras, build_registry_with_root};
 use shardstow_core::{
     default_export_tuning, export_book_parallel_shared_batched_with_progress, Catalog,
     ChapterCache, ChapterKey, CodecRegistry, ExportFormat, ExportProgress, MediaPack,
@@ -138,12 +138,47 @@ impl ShardstowHandle {
         fot_vocab_fd: i32,
         fot_table_fd: i32,
     ) -> Result<Self, String> {
+        Self::open_fds_with_extras(
+            catalog_fd,
+            vault_fd,
+            zstd_dict_fd,
+            media_fd,
+            model_fd,
+            vocab_fd,
+            manifest_fd,
+            &[],
+            fot_vocab_fd,
+            fot_table_fd,
+        )
+    }
+
+    /// Multi-model variant of `open_fds` taking extra `(model_fd, vocab_fd, manifest_fd)` triples
+    /// discovered under `models/<name>/` (zero `mmap`, zero disk copies).
+    /// Takes ownership of EVERY non-negative fd passed in (both root and extras), wrapping them
+    /// immediately into `File` so none leak on early error returns or drop.
+    ///
+    /// # Safety
+    /// Every non-negative fd (root and extras) must be a valid, uniquely-owned open fd.
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn open_fds_with_extras(
+        catalog_fd: i32,
+        vault_fd: i32,
+        zstd_dict_fd: i32,
+        media_fd: i32,
+        model_fd: i32,
+        vocab_fd: i32,
+        manifest_fd: i32,
+        extra_plm_fds: &[(i32, i32, i32)],
+        fot_vocab_fd: i32,
+        fot_table_fd: i32,
+    ) -> Result<Self, String> {
         use std::os::unix::io::FromRawFd;
         let opt_file = |fd: i32| -> Option<File> {
             (fd >= 0).then(|| File::from_raw_fd(fd))
         };
 
-        // Wrap EVERY non-negative fd immediately so none leak on early error returns.
+        // Wrap EVERY non-negative fd immediately (root + extras) so none leak on early errors.
         let cat_file = opt_file(catalog_fd);
         let vault_file = opt_file(vault_fd);
         let mut dict_file = opt_file(zstd_dict_fd);
@@ -151,6 +186,15 @@ impl ShardstowHandle {
         let model_file = opt_file(model_fd);
         let vocab_file = opt_file(vocab_fd);
         let manifest_file = opt_file(manifest_fd);
+        let mut extra_plm_files: Vec<(File, File, File)> = Vec::with_capacity(extra_plm_fds.len());
+        for &(m_fd, v_fd, man_fd) in extra_plm_fds {
+            let mf = opt_file(m_fd);
+            let vf = opt_file(v_fd);
+            let manf = opt_file(man_fd);
+            if let (Some(m), Some(v), Some(man)) = (mf, vf, manf) {
+                extra_plm_files.push((m, v, man));
+            }
+        }
         let fot_vocab_file = opt_file(fot_vocab_fd);
         let fot_table_file = opt_file(fot_table_fd);
 
@@ -186,7 +230,8 @@ impl ShardstowHandle {
         };
         let fot_files = fot_vocab_file.map(|fv| (fv, fot_table_file));
 
-        let registry = build_registry_from_files(zstd_dict, plm_files, fot_files);
+        let registry =
+            build_registry_from_files_with_extras(zstd_dict, plm_files, extra_plm_files, fot_files);
         let codec_names = registry.registered_ids().into_iter().map(|c| c.name()).collect();
 
         Ok(Self {
@@ -653,6 +698,125 @@ mod jni_bridge {
     }
 
     #[no_mangle]
+    pub extern "system" fn Java_com_shardstow_app_NativeBridge_nativeOpenVaultFdsMulti(
+        env: JNIEnv<'_>,
+        _class: JClass<'_>,
+        catalog_fd: jint,
+        vault_fd: jint,
+        zstd_dict_fd: jint,
+        media_fd: jint,
+        model_fd: jint,
+        vocab_fd: jint,
+        manifest_fd: jint,
+        extra_plm_fds: jni::objects::JIntArray<'_>,
+        fot_vocab_fd: jint,
+        fot_table_fd: jint,
+    ) -> jlong {
+        #[cfg(unix)]
+        {
+            let mut flat: Vec<jint> = Vec::new();
+            if !extra_plm_fds.is_null() {
+                let len = env.get_array_length(&extra_plm_fds).unwrap_or(0).max(0) as usize;
+                flat.resize(len, -1);
+                if len > 0 {
+                    if let Err(e) = env.get_int_array_region(&extra_plm_fds, 0, &mut flat) {
+                        // Still wrap all scalar fds so none leak on early failure.
+                        unsafe {
+                            let _ = ShardstowHandle::open_fds_with_extras(
+                                catalog_fd,
+                                vault_fd,
+                                zstd_dict_fd,
+                                media_fd,
+                                model_fd,
+                                vocab_fd,
+                                manifest_fd,
+                                &[],
+                                fot_vocab_fd,
+                                fot_table_fd,
+                            );
+                        }
+                        set_last_error(format!("read extra_plm_fds JNI array: {e}"));
+                        return 0;
+                    }
+                }
+            }
+            let triples: Vec<(i32, i32, i32)> = flat
+                .chunks(3)
+                .map(|c| {
+                    (
+                        c.first().copied().unwrap_or(-1),
+                        c.get(1).copied().unwrap_or(-1),
+                        c.get(2).copied().unwrap_or(-1),
+                    )
+                })
+                .collect();
+            if flat.len() % 3 != 0 {
+                // Transfer ownership of every fd immediately so none leak on malformed input.
+                let _ = unsafe {
+                    ShardstowHandle::open_fds_with_extras(
+                        -1,
+                        -1,
+                        zstd_dict_fd,
+                        media_fd,
+                        model_fd,
+                        vocab_fd,
+                        manifest_fd,
+                        &triples,
+                        fot_vocab_fd,
+                        fot_table_fd,
+                    )
+                };
+                if catalog_fd >= 0 {
+                    drop(unsafe { <File as std::os::unix::io::FromRawFd>::from_raw_fd(catalog_fd) });
+                }
+                if vault_fd >= 0 {
+                    drop(unsafe { <File as std::os::unix::io::FromRawFd>::from_raw_fd(vault_fd) });
+                }
+                set_last_error("extra_plm_fds length must be a multiple of 3");
+                return 0;
+            }
+            match unsafe {
+                ShardstowHandle::open_fds_with_extras(
+                    catalog_fd,
+                    vault_fd,
+                    zstd_dict_fd,
+                    media_fd,
+                    model_fd,
+                    vocab_fd,
+                    manifest_fd,
+                    &triples,
+                    fot_vocab_fd,
+                    fot_table_fd,
+                )
+            } {
+                Ok(h) => Box::into_raw(Box::new(h)) as jlong,
+                Err(e) => {
+                    set_last_error(e);
+                    0
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (
+                env,
+                catalog_fd,
+                vault_fd,
+                zstd_dict_fd,
+                media_fd,
+                model_fd,
+                vocab_fd,
+                manifest_fd,
+                extra_plm_fds,
+                fot_vocab_fd,
+                fot_table_fd,
+            );
+            set_last_error("fd opening is only supported on Unix/Android");
+            0
+        }
+    }
+
+    #[no_mangle]
     pub extern "system" fn Java_com_shardstow_app_NativeBridge_nativeReadChapterStream(
         mut env: JNIEnv<'_>,
         _class: JClass<'_>,
@@ -806,6 +970,42 @@ mod jni_bridge {
             unsafe {
                 drop(Box::from_raw(handle as *mut ShardstowHandle));
             }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::io::IntoRawFd;
+
+    #[test]
+    fn open_fds_with_extras_closes_all_fds_on_early_error() {
+        let f1 = File::open("/dev/null").unwrap().into_raw_fd();
+        let f2 = File::open("/dev/null").unwrap().into_raw_fd();
+        let f3 = File::open("/dev/null").unwrap().into_raw_fd();
+        let f4 = File::open("/dev/null").unwrap().into_raw_fd();
+        let res = unsafe {
+            ShardstowHandle::open_fds_with_extras(
+                -1,
+                f1,
+                -1,
+                -1,
+                -1,
+                -1,
+                -1,
+                &[(f2, f3, f4)],
+                -1,
+                -1,
+            )
+        };
+        assert!(res.is_err());
+        for fd in [f1, f2, f3, f4] {
+            let proc_fd = format!("/proc/self/fd/{fd}");
+            assert!(
+                !Path::new(&proc_fd).exists(),
+                "leaked fd {fd} ({proc_fd} still open)"
+            );
         }
     }
 }

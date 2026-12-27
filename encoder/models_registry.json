@@ -703,7 +703,11 @@
             "v6_bpb": 1.9337,
             "stem_bpb": 1.2741,
             "oracle_bpb": 1.2735,
-            "oracle_pick": { "stem": 9, "v6": 0, "zstd": 1 }
+            "oracle_pick": {
+              "stem": 9,
+              "v6": 0,
+              "zstd": 1
+            }
           },
           "pressbooks": {
             "raw_bytes": 58755,
@@ -711,7 +715,11 @@
             "v6_bpb": 1.9055,
             "stem_bpb": 1.4756,
             "oracle_bpb": 1.4195,
-            "oracle_pick": { "stem": 9, "v6": 0, "zstd": 1 }
+            "oracle_pick": {
+              "stem": 9,
+              "v6": 0,
+              "zstd": 1
+            }
           },
           "arxiv": {
             "raw_bytes": 201532,
@@ -719,7 +727,11 @@
             "v6_bpb": 2.3972,
             "stem_bpb": 1.4236,
             "oracle_bpb": 1.4236,
-            "oracle_pick": { "stem": 10, "v6": 0, "zstd": 0 }
+            "oracle_pick": {
+              "stem": 10,
+              "v6": 0,
+              "zstd": 0
+            }
           },
           "pes2o": {
             "raw_bytes": 163727,
@@ -727,7 +739,11 @@
             "v6_bpb": 1.9957,
             "stem_bpb": 1.401,
             "oracle_bpb": 1.3582,
-            "oracle_pick": { "stem": 8, "v6": 0, "zstd": 2 }
+            "oracle_pick": {
+              "stem": 8,
+              "v6": 0,
+              "zstd": 2
+            }
           },
           "stackexchange": {
             "raw_bytes": 65632,
@@ -735,7 +751,11 @@
             "v6_bpb": 1.9545,
             "stem_bpb": 1.5423,
             "oracle_bpb": 1.5423,
-            "oracle_pick": { "stem": 10, "v6": 0, "zstd": 0 }
+            "oracle_pick": {
+              "stem": 10,
+              "v6": 0,
+              "zstd": 0
+            }
           },
           "wikimedia": {
             "raw_bytes": 116631,
@@ -743,7 +763,11 @@
             "v6_bpb": 2.1407,
             "stem_bpb": 1.5131,
             "oracle_bpb": 1.5131,
-            "oracle_pick": { "stem": 10, "v6": 0, "zstd": 0 }
+            "oracle_pick": {
+              "stem": 10,
+              "v6": 0,
+              "zstd": 0
+            }
           }
         },
         "stem_overhead_bytes": 49871776,
@@ -768,12 +792,150 @@
       },
       "mixed_vault_smoke": {
         "content_sha256": "67f54a161c41f707c23e7190b37f70335d6cb37439eec28975c90952bf8ca598",
-        "simd_b16_t8": { "sec": 7.571, "peak_rss_mib": 153.4 },
-        "simd_b4_t4": { "sec": 8.027, "peak_rss_mib": 153.8 },
-        "scalar_b4_t4": { "sec": 47.533, "peak_rss_mib": 153.3 },
-        "verify_ok": { "frames": 10, "sec": 57.126, "peak_rss_mib": 150.6 },
+        "simd_b16_t8": {
+          "sec": 7.571,
+          "peak_rss_mib": 153.4
+        },
+        "simd_b4_t4": {
+          "sec": 8.027,
+          "peak_rss_mib": 153.8
+        },
+        "scalar_b4_t4": {
+          "sec": 47.533,
+          "peak_rss_mib": 153.3
+        },
+        "verify_ok": {
+          "frames": 10,
+          "sec": 57.126,
+          "peak_rss_mib": 150.6
+        },
         "verify_unknown_manifest_rc": 1,
         "verify_unknown_manifest_peak_rss_mib": 14.6
+      }
+    },
+    {
+      "id": "plm-mixed-v6-15m-cal",
+      "plm_version": 2,
+      "git_tag": "v0.0.18",
+      "git_rev": "v0.0.17-1-gfc954b8-dirty",
+      "recorded_at_utc": "2026-12-27T17:10:57Z",
+      "manifest_id": "0xe4d1cf7d453ebe7e",
+      "model_bytes": 19151936,
+      "model_sha256_prefix": "95fac9464066519b",
+      "params": 15734400,
+      "architecture": {
+        "vocab_size": 8192,
+        "d_model": 384,
+        "n_layers": 6,
+        "n_heads": 6,
+        "n_kv_heads": 2,
+        "d_ff": 1024,
+        "max_seq_len": 512,
+        "residual": "int16"
+      },
+      "calibration": {
+        "calib_int8_nll": 3.9306,
+        "logit_shift": 10,
+        "logit_span_p995": 28.8927,
+        "plm_version": 2,
+        "res_real_full_scale": 156.311,
+        "res_scale": 0.00477
+      },
+      "training": {
+        "corpus": "encoder/artifacts/corpus_v6/train_mixed_1gb.md",
+        "train_bytes": 551848215,
+        "steps": 8000,
+        "batch_size": 16,
+        "grad_accum": 1,
+        "lr": 0.001,
+        "weight_decay": 0.05,
+        "elapsed_sec": 1241.4,
+        "best_step": 8000,
+        "best_val_loss": 3.7543,
+        "bytes_per_token": 3.63,
+        "vocab_bytes_sha256_prefix": "b2e31701258e0cef",
+        "head_dim": 64
+      },
+      "eval_ptq_gap_heldout_books_16ch": {
+        "n_chunks": 16,
+        "fp_nll": 4.5498,
+        "int8_nll": 4.5952,
+        "gap_nats": 0.0454
+      },
+      "eval_20books_heldout": {
+        "books": 20,
+        "chapters": 471,
+        "raw_bytes": 8849616,
+        "vault_bytes": 1625615,
+        "hybrid_bpb_frames": 1.4695,
+        "baseline_41m_bpb_frames": 1.4129,
+        "delta_vs_41m_bpb": 0.0567,
+        "tokens": 2450701,
+        "skipped": 160757,
+        "skip_pct": 6.56,
+        "hybrid_split": {
+          "plm": 471,
+          "zstd_dict": 0,
+          "fot_zstd": 0
+        },
+        "ptq_fix": "cdf_exp_lut peak 2^24 + exact CDF-24 NLL + logit_shift refinement",
+        "note": "41M->15M saves 30.59 MB model overhead at +0.0567 bpb, making 15M smaller in total vault size below ~4.32 GB raw prose."
+      },
+      "x86_64_book5_vs_41m": {
+        "book_id": 5,
+        "title": "Coyote Frontier",
+        "chapters": 28,
+        "raw_bytes": 564560,
+        "content_sha256": "10ff135880956b267fc5da01ef038c3a458aa093ca7ca19e2fd5eae08ceac638",
+        "all_bit_exact": true,
+        "results": {
+          "v6_41m_b16_t8": { "sec": 23.023, "peak_rss_mib": 102.0 },
+          "v6_41m_b4_t4": { "sec": 33.901, "peak_rss_mib": 102.3 },
+          "v6_15m_b16_t8": { "sec": 11.988, "peak_rss_mib": 63.8 },
+          "v6_15m_b4_t4": { "sec": 13.286, "peak_rss_mib": 43.3 }
+        },
+        "speedup_b16_t8": 1.92,
+        "speedup_b4_t4": 2.55
+      },
+      "three_model_smoke": {
+        "models": [
+          "plm-mixed-v6-41m-cal",
+          "plm-stem-v1-41m",
+          "plm-mixed-v6-15m-cal"
+        ],
+        "content_sha256": "c35801a6694ad2ead56fe9f44c347e7021130299d206f676afe02852894ece91",
+        "exports": {
+          "b16_t8": { "sec": 10.001, "peak_rss_mib": 152.7 },
+          "b4_t4": { "sec": 10.240, "peak_rss_mib": 152.3 }
+        },
+        "verify": {
+          "frames": 9,
+          "sec": 99.923,
+          "peak_rss_mib": 169.1
+        },
+        "phone_exynos2100_saf": {
+          "device": "Samsung SM-G990E (Exynos 2100, asimddp, Android 16)",
+          "single_model_backcompat_open_ms": 128,
+          "single_model_cold_launch_ms": 307,
+          "single_model_search_ms": 1,
+          "multi_model_open_ms": 266,
+          "multi_model_extra_models": 2,
+          "multi_model_search_ms": 0,
+          "export_book1_epub_ms": 59534,
+          "export_book1_epub_bytes": 75382,
+          "inner_files": 13,
+          "bit_exact_match": true,
+          "content_sha256": "c35801a6694ad2ead56fe9f44c347e7021130299d206f676afe02852894ece91",
+          "native_heap_1model_mib": 77.9,
+          "pss_1model_mib": 118.8,
+          "rss_1model_mib": 234.2,
+          "native_heap_3models_mib": 138.4,
+          "pss_3models_mib": 173.5,
+          "rss_3models_mib": 292.3,
+          "thermal_ap_c": 36.5,
+          "thermal_skin_c": 33.6,
+          "thermal_status": 0
+        }
       }
     }
   ]

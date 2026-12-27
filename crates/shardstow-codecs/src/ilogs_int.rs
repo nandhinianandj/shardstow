@@ -843,6 +843,13 @@ enum ModelSource {
         files: Arc<Mutex<Option<(File, File, File)>>>,
         cell: Arc<OnceLock<Result<(Arc<PlmModel>, u64), String>>>,
     },
+    /// Fd-backed lazy model whose ~1 KB `model_manifest.json` was already indexed to obtain
+    /// `manifest_id` (and closed immediately); `model.bin` + `vocab_bytes.bin` stay lazy.
+    LazyFd {
+        files: Arc<Mutex<Option<(File, File)>>>,
+        manifest_id: u64,
+        cell: Arc<OnceLock<Result<(Arc<PlmModel>, u64), String>>>,
+    },
     Multi(Arc<HashMap<u64, ModelSource>>),
 }
 
@@ -1803,6 +1810,7 @@ impl IlogsIntCodec {
                 .get()
                 .and_then(|r| r.as_ref().ok().map(|(_, id)| vec![*id]))
                 .unwrap_or_default(),
+            ModelSource::LazyFd { manifest_id, .. } => vec![*manifest_id],
             ModelSource::Multi(map) => {
                 let mut ids: Vec<u64> = map.keys().copied().collect();
                 ids.sort_unstable();
@@ -1819,6 +1827,66 @@ impl IlogsIntCodec {
                 files: Arc::new(Mutex::new(Some((model_file, vocab_file, manifest_file)))),
                 cell: Arc::new(OnceLock::new()),
             },
+        }
+    }
+
+    /// Lazy-load one or more pinned models directly from open `File` / Android SAF detached fds
+    /// (zero `mmap`, zero copy to disk). Takes optional root `(model, vocab, manifest)` triple
+    /// plus extra triples discovered under `models/<name>/`.
+    ///
+    /// When only 1 triple is supplied, behaves identically to `lazy_from_files` (reads nothing
+    /// until first decode). When 2+ triples are supplied, reads ONLY the ~1 KB `manifest_file`
+    /// per entry to register its `manifest_id` and immediately drops the manifest fd; `model_file`
+    /// and `vocab_file` stay strictly lazy until first frame needing that `manifest_id`.
+    /// Every `File` closes automatically on drop (including skipped/duplicate entries).
+    pub fn lazy_from_fds_with_extras(
+        root_model: Option<(File, File, File)>,
+        extras: Vec<(File, File, File)>,
+    ) -> Self {
+        let mut triples: Vec<(File, File, File)> =
+            Vec::with_capacity(usize::from(root_model.is_some()) + extras.len());
+        if let Some(root) = root_model {
+            triples.push(root);
+        }
+        triples.extend(extras);
+
+        match triples.len() {
+            0 => Self::new_unloaded(),
+            1 => {
+                let (mf, vf, manf) = triples.into_iter().next().unwrap();
+                Self::lazy_from_files(mf, vf, manf)
+            }
+            _ => {
+                let mut map: HashMap<u64, ModelSource> = HashMap::with_capacity(triples.len());
+                for (mf, vf, mut manf) in triples {
+                    let mut manifest_bytes = Vec::new();
+                    if manf
+                        .seek(SeekFrom::Start(0))
+                        .and_then(|_| manf.read_to_end(&mut manifest_bytes))
+                        .is_err()
+                    {
+                        // `mf`, `vf`, `manf` drop cleanly here with zero fd leak.
+                        continue;
+                    }
+                    drop(manf);
+                    let mid = manifest_id_from_bytes(&manifest_bytes);
+                    map.entry(mid).or_insert_with(|| ModelSource::LazyFd {
+                        files: Arc::new(Mutex::new(Some((mf, vf)))),
+                        manifest_id: mid,
+                        cell: Arc::new(OnceLock::new()),
+                    });
+                }
+                match map.len() {
+                    0 => Self::new_unloaded(),
+                    1 => {
+                        let (_, single) = map.into_iter().next().unwrap();
+                        Self { source: single }
+                    }
+                    _ => Self {
+                        source: ModelSource::Multi(Arc::new(map)),
+                    },
+                }
+            }
         }
     }
 
@@ -1866,6 +1934,34 @@ impl IlogsIntCodec {
                         .map_err(|e| e.to_string())?;
                     let mid = manifest_id_from_bytes(&manifest_bytes);
                     Ok((Arc::new(model), mid))
+                });
+                match res {
+                    Ok((m, id)) => (Arc::clone(m), *id),
+                    Err(e) => return Err(CodecError::Decompress(e.clone())),
+                }
+            }
+            ModelSource::LazyFd {
+                files,
+                manifest_id: expected_mid,
+                cell,
+            } => {
+                let res = cell.get_or_init(|| {
+                    let (mut mf, mut vf) = files
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .ok_or_else(|| "PLM asset fds already consumed".to_string())?;
+                    let mut model_bytes = Vec::new();
+                    mf.seek(SeekFrom::Start(0))
+                        .and_then(|_| mf.read_to_end(&mut model_bytes))
+                        .map_err(|e| format!("failed to read model.bin fd: {e}"))?;
+                    let mut vocab_bytes = Vec::new();
+                    vf.seek(SeekFrom::Start(0))
+                        .and_then(|_| vf.read_to_end(&mut vocab_bytes))
+                        .map_err(|e| format!("failed to read vocab_bytes.bin fd: {e}"))?;
+                    let model = PlmModel::from_bytes(&model_bytes, &vocab_bytes)
+                        .map_err(|e| e.to_string())?;
+                    Ok((Arc::new(model), *expected_mid))
                 });
                 match res {
                     Ok((m, id)) => (Arc::clone(m), *id),

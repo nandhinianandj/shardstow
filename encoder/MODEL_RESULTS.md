@@ -136,3 +136,37 @@ Barrier / fusion: adaptive short-spin + Condvar park, fused gate+up+silu (8 fewe
 | `verify` (unknown `manifest_id`) | SIMD | — | `14.6 MiB` | `rc=1` (clean error, zero weights loaded) |
 
 - Full inner-content SHA-256 across all 3 exports: `67f54a161c41f707c23e7190b37f70335d6cb37439eec28975c90952bf8ca598`.
+
+## 8. Fast Mobile Tier — `plm-mixed-v6-15m-cal` (`PLM2`, `CDF-24`, `head_dim=64`)
+
+- Manifest ID: `0xe4d1cf7d453ebe7e` · Params: `15.73M` · `model.bin`: `19,151,936 B` (`19.15 MB`, **`2.60×` smaller** than `41M`) · `vocab=8192` (`3.63 B/tok`).
+- Training / PTQ: `best_step=8000`, `best_val_loss=3.7543`, `calib_int8_nll=3.9306`, `logit_shift=10`, `res_real_full_scale=156.311` (`res_scale=0.004770`); apples-to-apples PTQ gap (`16` chunks): **`+0.0454` nats** (`fp=4.5498`, `int8=4.5952`).
+
+### 8a. 20-Book Zero-Overlap Held-Out vs `41M` & `v4-plm2`
+
+| Model | Params / Size | Eval Set | Frames bpb | Skip % | Notes |
+| --- | ---: | --- | ---: | ---: | --- |
+| `plm-mixed-v6-41m-cal` | `40.90M / 49.74 MB` | 20 books (`471` ch, `8.85 MB`) | **`1.4129`** | — | Full desktop tier |
+| **`plm-mixed-v6-15m-cal`** | **`15.73M / 19.15 MB`** | 20 books (`471` ch, `8.85 MB`) | **`1.4695`** | `6.56%` | `+0.0567 bpb` vs `41M` (`471/471` PLM2) |
+| `plm-mixed-v4-plm2` | `15.73M / 19.15 MB` | 1 MB mixed (`50` ch, `v0.0.5`) | `1.7103` | — | Legacy `CDF-16` / smaller train corpus |
+
+- 41M->15M saves 30.59 MB model overhead at +0.0567 bpb, making 15M smaller in total vault size below ~4.32 GB raw prose.
+
+### 8b. Ryzen 9 Export Timing — `41M` vs `15M` (`book 5` *Coyote Frontier*, `28` ch, `564,560 B` raw)
+
+| Setting | `v6-41m-cal` Time / RSS | `v6-15m-cal` Time / RSS | Speedup | SHA-256 |
+| --- | ---: | ---: | ---: | --- |
+| `B=16, T=8` (desktop) | `23.023 s` / `102.0 MiB` | **`11.988 s`** / `63.8 MiB` | **`1.92×`** | exact |
+| `B=4, T=4` (mobile-equiv) | `33.901 s` / `102.3 MiB` | **`13.286 s`** / `43.3 MiB` | **`2.55×`** | exact |
+
+- All 4 exports bit-exact `content_sha256`: `10ff135880956b267fc5da01ef038c3a458aa093ca7ca19e2fd5eae08ceac638`.
+
+### 8c. Three-Model Mixed Vault Smoke Test (`v6-41m` + `stem-v1-41m` + `v6-15m`)
+
+| Operation | Wall Time | Peak RSS | Result |
+| --- | ---: | ---: | --- |
+| `export 1 --fmt epub` (`B=16, T=8`) | `10.001 s` | `152.7 MiB` | `sha256=c35801a6694ad2ea…` |
+| `export 1 --fmt epub` (`B=4, T=4`) | `10.240 s` | `152.3 MiB` | bit-exact match |
+| `verify` (`unpack_stream` + CRC32) | `99.923 s` | `169.1 MiB` | `verified_frames: 9` |
+
+- **Phone Exynos 2100 zero-copy SAF (`Samsung SM-G990E (Exynos 2100, asimddp, Android 16)`):** single-model back-compat open **`128 ms`** (`extraModels=0`, `1 ms` search) · 3-model SAF open **`266 ms`** (`extraModels=2`, `0 ms` search) · export `book 1` (`9` ch, `75,382 B` `.epub`) **`59.53 s`** (`AP 36.5°C / SKIN 33.6°C / mStatus=0`) · mem (3 models resident): `Native Heap 138.4 MiB` / `PSS 173.5 MiB` / `RSS 292.3 MiB` (vs 1 model: `77.9` / `118.8` / `234.2 MiB`) · **bit-exact ARM64 ↔ x86_64 SHA-256** (`13` inner files, `c35801a6694ad2ead56fe9f44c347e7021130299d206f676afe02852894ece91`).

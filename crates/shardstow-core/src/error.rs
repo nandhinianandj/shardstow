@@ -14,6 +14,8 @@ pub enum CodecError {
     Decompress(String),
     #[error("invalid payload: {0}")]
     InvalidPayload(String),
+    #[error("decode cancelled")]
+    Cancelled,
 }
 
 #[derive(Debug, Error)]
@@ -40,6 +42,8 @@ pub enum CoreError {
     Serde(#[from] serde_json::Error),
     #[error("export error: {0}")]
     Export(String),
+    #[error("export cancelled")]
+    Cancelled,
 }
 
 impl From<redb::Error> for CoreError {

@@ -6,11 +6,20 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use crate::catalog::{BookRecord, Catalog, ChapterRecord};
-use crate::codec::CodecRegistry;
+use crate::codec::{CodecRegistry, DecodeProgress};
 use crate::error::CoreError;
 use crate::media::MediaPack;
 use crate::stream::{collect_verified_bytes, VerifiedChapterStream};
 use crate::vault::{SharedVaultReader, VaultReader};
+
+/// Progress snapshot reported during single-book export.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExportProgress {
+    pub chapters_done: usize,
+    pub chapters_total: usize,
+    pub tokens_done: u64,
+    pub tokens_total: u64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportFormat {
@@ -171,12 +180,43 @@ pub fn export_book_parallel_shared_batched<M: Read + Seek>(
     catalog: &Catalog,
     vault: &SharedVaultReader,
     registry: &CodecRegistry,
+    media: Option<&mut MediaPack<M>>,
+    book_id: u64,
+    format: ExportFormat,
+    out_dir: &Path,
+    max_threads: usize,
+    batch_size: usize,
+) -> Result<PathBuf, CoreError> {
+    export_book_parallel_shared_batched_with_progress(
+        catalog,
+        vault,
+        registry,
+        media,
+        book_id,
+        format,
+        out_dir,
+        max_threads,
+        batch_size,
+        &mut |_| true,
+    )
+}
+
+/// Progress- and cancellation-aware counterpart to `export_book_parallel_shared_batched`.
+///
+/// Returning `false` from `on_progress` stops decoding promptly and returns `CoreError::Cancelled`
+/// without creating or replacing the destination file.
+#[allow(clippy::too_many_arguments)]
+pub fn export_book_parallel_shared_batched_with_progress<M: Read + Seek>(
+    catalog: &Catalog,
+    vault: &SharedVaultReader,
+    registry: &CodecRegistry,
     mut media: Option<&mut MediaPack<M>>,
     book_id: u64,
     format: ExportFormat,
     out_dir: &Path,
     max_threads: usize,
     batch_size: usize,
+    on_progress: &mut dyn FnMut(ExportProgress) -> bool,
 ) -> Result<PathBuf, CoreError> {
     let book = catalog
         .get_book(book_id)?
@@ -186,17 +226,30 @@ pub fn export_book_parallel_shared_batched<M: Read + Seek>(
         return Err(CoreError::Export(format!("book {book_id} has no chapters")));
     }
 
+    let chapters_total = chapters.len();
+    if !on_progress(ExportProgress {
+        chapters_done: 0,
+        chapters_total,
+        tokens_done: 0,
+        tokens_total: 0,
+    }) {
+        return Err(CoreError::Cancelled);
+    }
+
     let workers = max_threads
         .max(1)
         .min(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
     let eff_batch = batch_size.max(1);
 
     let mut results: Vec<Option<Result<String, CoreError>>> =
-        (0..chapters.len()).map(|_| None).collect();
+        (0..chapters_total).map(|_| None).collect();
+    let mut chapters_done = 0usize;
+    let mut tokens_done_base = 0u64;
+    let mut tokens_total_seen = 0u64;
 
-    if eff_batch > 1 && chapters.len() > 1 {
+    if eff_batch > 1 && chapters_total > 1 {
         // Read compressed frames once so we can group batch-compatible `(codec_id, manifest_id)` runs.
-        let mut frames = Vec::with_capacity(chapters.len());
+        let mut frames = Vec::with_capacity(chapters_total);
         let mut groups: std::collections::BTreeMap<(u8, u64), Vec<usize>> =
             std::collections::BTreeMap::new();
         for (idx, ch) in chapters.iter().enumerate() {
@@ -210,6 +263,7 @@ pub fn export_book_parallel_shared_batched<M: Read + Seek>(
                 }
                 Err(e) => {
                     results[idx] = Some(Err(e));
+                    chapters_done += 1;
                     frames.push(None);
                 }
             }
@@ -230,6 +284,7 @@ pub fn export_book_parallel_shared_batched<M: Read + Seek>(
                         results[idx] = Some(Err(CoreError::Codec(
                             crate::error::CodecError::Decompress(msg.clone()),
                         )));
+                        chapters_done += 1;
                     }
                     // Preserve exact error variant for the first failing index in chapter order.
                     if let Some(&first_idx) = indices.first() {
@@ -245,8 +300,35 @@ pub fn export_book_parallel_shared_batched<M: Read + Seek>(
                     (payload.clone(), hdr.raw_len)
                 })
                 .collect();
-            match codec.unpack_batch_sync(&items, manifest_id, eff_batch, workers) {
+            let mut group_tokens_done = 0u64;
+            let mut group_tokens_total = 0u64;
+            let mut group_cancelled = false;
+            let mut adapter = |dp: DecodeProgress| -> bool {
+                group_tokens_done = dp.tokens_done;
+                group_tokens_total = dp.tokens_total;
+                let keep = on_progress(ExportProgress {
+                    chapters_done: (chapters_done + dp.items_done).min(chapters_total),
+                    chapters_total,
+                    tokens_done: tokens_done_base + dp.tokens_done,
+                    tokens_total: (tokens_total_seen + dp.tokens_total)
+                        .max(tokens_done_base + dp.tokens_done),
+                });
+                if !keep {
+                    group_cancelled = true;
+                }
+                keep
+            };
+            match codec.unpack_batch_sync_with_progress(
+                &items,
+                manifest_id,
+                eff_batch,
+                workers,
+                &mut adapter,
+            ) {
                 Some(batch_out) => {
+                    if group_cancelled {
+                        return Err(CoreError::Cancelled);
+                    }
                     if batch_out.len() != indices.len() {
                         let msg = format!(
                             "codec {} returned {} batch outputs for {} inputs",
@@ -257,16 +339,31 @@ pub fn export_book_parallel_shared_batched<M: Read + Seek>(
                         for &idx in &indices {
                             results[idx] = Some(Err(CoreError::Export(msg.clone())));
                         }
+                        chapters_done += indices.len();
                         continue;
                     }
                     for (&idx, raw_res) in indices.iter().zip(batch_out.into_iter()) {
                         let (hdr, _) = frames[idx].take().unwrap();
                         let ch = &chapters[idx];
                         let verified = match raw_res {
+                            Err(crate::error::CodecError::Cancelled) => {
+                                return Err(CoreError::Cancelled);
+                            }
                             Err(e) => Err(CoreError::Codec(e)),
                             Ok(raw) => verify_decoded_chapter(&hdr, ch, &raw),
                         };
                         results[idx] = Some(verified);
+                    }
+                    chapters_done += indices.len();
+                    tokens_done_base += group_tokens_done;
+                    tokens_total_seen += group_tokens_total;
+                    if !on_progress(ExportProgress {
+                        chapters_done: chapters_done.min(chapters_total),
+                        chapters_total,
+                        tokens_done: tokens_done_base,
+                        tokens_total: tokens_total_seen.max(tokens_done_base),
+                    }) {
+                        return Err(CoreError::Cancelled);
                     }
                 }
                 None => unbatched.extend(indices),
@@ -276,51 +373,135 @@ pub fn export_book_parallel_shared_batched<M: Read + Seek>(
         if !unbatched.is_empty() {
             let unbatched_workers = workers.min(unbatched.len());
             let next_pos = std::sync::atomic::AtomicUsize::new(0);
+            let done_atomic = std::sync::atomic::AtomicUsize::new(chapters_done);
+            let cancelled = std::sync::atomic::AtomicBool::new(false);
             let slots: Vec<std::sync::Mutex<Option<Result<String, CoreError>>>> =
                 (0..unbatched.len()).map(|_| std::sync::Mutex::new(None)).collect();
-            std::thread::scope(|scope| {
-                for _ in 0..unbatched_workers {
-                    scope.spawn(|| loop {
-                        let pos = next_pos.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if pos >= unbatched.len() {
+            let run_unbatched = |report_cb: Option<&mut dyn FnMut(ExportProgress) -> bool>| {
+                let mut cb = report_cb;
+                loop {
+                    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    let pos = next_pos.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if pos >= unbatched.len() {
+                        break;
+                    }
+                    let idx = unbatched[pos];
+                    let ch = &chapters[idx];
+                    let (hdr, payload) = frames[idx].as_ref().unwrap();
+                    let res = decode_frame_sync(registry, *hdr, payload.clone(), ch);
+                    *slots[pos].lock().unwrap() = Some(res);
+                    let done = done_atomic.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if let Some(f) = cb.as_deref_mut() {
+                        if !f(ExportProgress {
+                            chapters_done: done.min(chapters_total),
+                            chapters_total,
+                            tokens_done: tokens_done_base,
+                            tokens_total: tokens_total_seen,
+                        }) {
+                            cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
                             break;
                         }
-                        let idx = unbatched[pos];
-                        let ch = &chapters[idx];
-                        let (hdr, payload) = frames[idx].as_ref().unwrap();
-                        let res = decode_frame_sync(registry, *hdr, payload.clone(), ch);
-                        *slots[pos].lock().unwrap() = Some(res);
-                    });
+                    }
                 }
-            });
+            };
+            if unbatched_workers <= 1 {
+                run_unbatched(Some(&mut *on_progress));
+            } else {
+                std::thread::scope(|scope| {
+                    for _ in 1..unbatched_workers {
+                        scope.spawn(|| loop {
+                            if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                                break;
+                            }
+                            let pos = next_pos.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if pos >= unbatched.len() {
+                                break;
+                            }
+                            let idx = unbatched[pos];
+                            let ch = &chapters[idx];
+                            let (hdr, payload) = frames[idx].as_ref().unwrap();
+                            let res = decode_frame_sync(registry, *hdr, payload.clone(), ch);
+                            *slots[pos].lock().unwrap() = Some(res);
+                            done_atomic.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        });
+                    }
+                    run_unbatched(Some(&mut *on_progress));
+                });
+            }
+            if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(CoreError::Cancelled);
+            }
             for (pos, slot) in slots.into_iter().enumerate() {
                 results[unbatched[pos]] = slot.into_inner().unwrap();
             }
         }
     } else {
-        let per_ch_workers = workers.min(chapters.len());
+        let per_ch_workers = workers.min(chapters_total);
         let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let done_atomic = std::sync::atomic::AtomicUsize::new(0);
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
         let slots: Vec<std::sync::Mutex<Option<Result<String, CoreError>>>> =
-            (0..chapters.len()).map(|_| std::sync::Mutex::new(None)).collect();
-        std::thread::scope(|scope| {
-            for _ in 0..per_ch_workers {
-                scope.spawn(|| loop {
-                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if idx >= chapters.len() {
+            (0..chapters_total).map(|_| std::sync::Mutex::new(None)).collect();
+        let run_single = |report_cb: Option<&mut dyn FnMut(ExportProgress) -> bool>| {
+            let mut cb = report_cb;
+            loop {
+                if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= chapters_total {
+                    break;
+                }
+                let ch = &chapters[idx];
+                let res = decode_chapter_shared_sync(vault, registry, ch);
+                *slots[idx].lock().unwrap() = Some(res);
+                let done = done_atomic.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if let Some(f) = cb.as_deref_mut() {
+                    if !f(ExportProgress {
+                        chapters_done: done.min(chapters_total),
+                        chapters_total,
+                        tokens_done: 0,
+                        tokens_total: 0,
+                    }) {
+                        cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
                         break;
                     }
-                    let ch = &chapters[idx];
-                    let res = decode_chapter_shared_sync(vault, registry, ch);
-                    *slots[idx].lock().unwrap() = Some(res);
-                });
+                }
             }
-        });
+        };
+        if per_ch_workers <= 1 {
+            run_single(Some(&mut *on_progress));
+        } else {
+            std::thread::scope(|scope| {
+                for _ in 1..per_ch_workers {
+                    scope.spawn(|| loop {
+                        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= chapters_total {
+                            break;
+                        }
+                        let ch = &chapters[idx];
+                        let res = decode_chapter_shared_sync(vault, registry, ch);
+                        *slots[idx].lock().unwrap() = Some(res);
+                        done_atomic.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    });
+                }
+                run_single(Some(&mut *on_progress));
+            });
+        }
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(CoreError::Cancelled);
+        }
         for (idx, slot) in slots.into_iter().enumerate() {
             results[idx] = slot.into_inner().unwrap();
         }
     }
 
-    let mut decoded = Vec::with_capacity(chapters.len());
+    let mut decoded = Vec::with_capacity(chapters_total);
     for (idx, slot) in results.into_iter().enumerate() {
         let item = slot
             .ok_or_else(|| CoreError::Export(format!("missing decoded chapter {idx}")))?;

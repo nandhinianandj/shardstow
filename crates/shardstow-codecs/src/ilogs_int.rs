@@ -10,11 +10,13 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use bytes::Bytes;
 use futures_util::stream;
-use shardstow_core::{manifest_id_from_bytes, BoxStream, CodecError, CodecId, ColdCodec};
+use shardstow_core::{
+    manifest_id_from_bytes, BoxStream, CodecError, CodecId, ColdCodec, DecodeProgress,
+};
 
 use crate::int_coder::{
     attn_scores_gqa_i8, attn_weighted_v_i8, dot_i8, dot_i8_batch_i32, dot_i8_batch_multi_i32,
@@ -843,15 +845,25 @@ enum ModelSource {
     },
 }
 
-/// Atomic generation-based spin barrier with yield fallback for persistent row-parallel workers.
-/// Pads `arrived` and `phase` onto separate 64-byte cache lines to eliminate false sharing.
+/// Adaptive generation-based barrier: spins briefly for lock-free zero-syscall handoff on
+/// synchronized cores, then parks via `Condvar` instead of slamming `yield_now()` (`sched_yield`
+/// thrashing) when a worker is preempted or thermal-throttled on big.LITTLE mobile SoCs.
+/// Pads atomic counters onto separate 64-byte cache lines to eliminate false sharing.
 #[repr(align(64))]
 struct AlignedUsize(AtomicUsize);
+
+#[cfg(target_arch = "aarch64")]
+const BARRIER_SPIN_LIMIT: u32 = 1_024;
+#[cfg(not(target_arch = "aarch64"))]
+const BARRIER_SPIN_LIMIT: u32 = 8_192;
 
 struct SpinBarrier {
     n: usize,
     arrived: AlignedUsize,
     phase: AlignedUsize,
+    parked: AlignedUsize,
+    wait_mu: Mutex<()>,
+    wait_cv: Condvar,
 }
 
 impl SpinBarrier {
@@ -860,6 +872,9 @@ impl SpinBarrier {
             n,
             arrived: AlignedUsize(AtomicUsize::new(0)),
             phase: AlignedUsize(AtomicUsize::new(0)),
+            parked: AlignedUsize(AtomicUsize::new(0)),
+            wait_mu: Mutex::new(()),
+            wait_cv: Condvar::new(),
         }
     }
 
@@ -871,15 +886,27 @@ impl SpinBarrier {
         let my_phase = self.phase.0.load(Ordering::Relaxed);
         if self.arrived.0.fetch_add(1, Ordering::AcqRel) + 1 == self.n {
             self.arrived.0.store(0, Ordering::Relaxed);
-            self.phase.0.store(my_phase.wrapping_add(1), Ordering::Release);
+            self.phase.0.store(my_phase.wrapping_add(1), Ordering::SeqCst);
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if self.parked.0.load(Ordering::SeqCst) > 0 {
+                let _guard = self.wait_mu.lock().unwrap();
+                self.wait_cv.notify_all();
+            }
         } else {
             let mut spins = 0u32;
             while self.phase.0.load(Ordering::Acquire) == my_phase {
-                if spins < 65_536 {
+                if spins < BARRIER_SPIN_LIMIT {
                     std::hint::spin_loop();
                     spins += 1;
                 } else {
-                    std::thread::yield_now();
+                    self.parked.0.fetch_add(1, Ordering::SeqCst);
+                    let mut guard = self.wait_mu.lock().unwrap();
+                    while self.phase.0.load(Ordering::Acquire) == my_phase {
+                        guard = self.wait_cv.wait(guard).unwrap();
+                    }
+                    drop(guard);
+                    self.parked.0.fetch_sub(1, Ordering::Release);
+                    break;
                 }
             }
         }
@@ -1006,25 +1033,34 @@ fn decode_batch_with_model(
     items: &[(Bytes, u32)],
     batch_size: usize,
     max_threads: usize,
+    on_progress: Option<&mut dyn FnMut(DecodeProgress) -> bool>,
 ) -> Vec<Result<(Vec<u8>, usize), CodecError>> {
+    const PROGRESS_EVERY_STEPS: u64 = 64;
+    let items_total = items.len();
     let mut results: Vec<Option<Result<(Vec<u8>, usize), CodecError>>> =
-        (0..items.len()).map(|_| None).collect();
-    let mut pending = VecDeque::with_capacity(items.len());
+        (0..items_total).map(|_| None).collect();
+    let mut pending = VecDeque::with_capacity(items_total);
+    let mut items_done = 0usize;
+    let mut tokens_total = 0u64;
     for (i, (payload, _)) in items.iter().enumerate() {
         if payload.len() < 4 {
             results[i] = Some(Err(CodecError::InvalidPayload(
                 "PLM frame payload < 4 bytes".into(),
             )));
+            items_done += 1;
             continue;
         }
         let n_tokens = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
         if n_tokens == 0 {
             results[i] = Some(Ok((Vec::new(), 0)));
+            items_done += 1;
             continue;
         }
+        tokens_total += n_tokens as u64;
         pending.push_back(i);
     }
 
+    let mut cancelled = false;
     if !pending.is_empty() {
         let cfg = &model.cfg;
         let is_v2 = cfg.version == PLM2_VERSION;
@@ -1066,7 +1102,11 @@ fn decode_batch_with_model(
         let results_shared = SyncUnsafe::new(results);
         let pending_shared = SyncUnsafe::new(pending);
 
-        let worker_loop = |tid: usize| {
+        let worker_loop = |tid: usize, mut cb_opt: Option<&mut dyn FnMut(DecodeProgress) -> bool>| -> bool {
+            let mut done_items = items_done;
+            let mut done_tokens = 0u64;
+            let mut batch_steps = 0u64;
+            let mut was_cancelled = false;
             let mut xs: Vec<&[i8]> = Vec::with_capacity(eff_batch);
             let mut out_i8: Vec<&mut [i8]> = Vec::with_capacity(eff_batch);
             let mut out_i8_b: Vec<&mut [i8]> = Vec::with_capacity(eff_batch);
@@ -1091,8 +1131,12 @@ fn decode_batch_with_model(
                     let ptrs = unsafe { &mut *ptrs_shared.get() };
                     let logit_indices = unsafe { &mut *logit_idx_shared.get() };
 
+                    let mut finished_any = false;
                     if !first_step {
                         let mut b = 0usize;
+                        let prev_active = slots.len() as u64;
+                        done_tokens += prev_active;
+                        batch_steps += 1;
                         while b < slots.len() {
                             let finished = {
                                 let s = unsafe { &mut *slots[b].get() };
@@ -1115,6 +1159,8 @@ fn decode_batch_with_model(
                                 s.idx >= s.n_tokens
                             };
                             if finished {
+                                finished_any = true;
+                                done_items += 1;
                                 let old = unsafe { &mut *slots[b].get() };
                                 let done_idx = old.item_idx;
                                 let done_bytes = std::mem::take(&mut old.out);
@@ -1164,7 +1210,29 @@ fn decode_batch_with_model(
                             }
                         }
                     }
+                    let report_initial = first_step;
                     first_step = false;
+
+                    if report_initial
+                        || finished_any
+                        || slots.is_empty()
+                        || (batch_steps > 0 && batch_steps % PROGRESS_EVERY_STEPS == 0)
+                    {
+                        if let Some(cb) = cb_opt.as_deref_mut() {
+                            let keep = cb(DecodeProgress {
+                                items_done: done_items,
+                                items_total,
+                                tokens_done: done_tokens,
+                                tokens_total,
+                            });
+                            if !keep {
+                                was_cancelled = true;
+                                stop.store(true, Ordering::Relaxed);
+                                barrier.wait();
+                                break;
+                            }
+                        }
+                    }
 
                     if slots.is_empty() {
                         stop.store(true, Ordering::Relaxed);
@@ -1428,7 +1496,8 @@ fn decode_batch_with_model(
                     }
                     barrier.wait();
 
-                    // 6. Gate + Up projections (row-parallel, combined before one barrier).
+                    // 6+7. Gate + Up projections fused with SiLU LUT * Up on owned [ff_r0..ff_r1] rows
+                    // while buffers stay L1-hot (saves 1 barrier per layer = 8 fewer barriers/token).
                     if ff_r0 < ff_r1 {
                         xs.clear();
                         out_i8.clear();
@@ -1460,17 +1529,15 @@ fn decode_batch_with_model(
                             &lw.up.sh[ff_r0..ff_r1],
                             &mut out_i8_b,
                         );
-                    }
-                    barrier.wait();
-
-                    // 7. SiLU LUT + elementwise product (slot-parallel).
-                    for b in (tid..n_act).step_by(workers) {
-                        let s = unsafe { &mut *slots[b].get() };
-                        for i in 0..cfg.d_ff {
-                            let g_act =
-                                model.silu_lut[(s.kv.gate_buf[i] as i32 + 128) as usize] as i32;
-                            s.kv.mid_buf[i] =
-                                clamp_i8_i64(((g_act * (s.kv.up_buf[i] as i32)) >> 7) as i64);
+                        let row_len = ff_r1 - ff_r0;
+                        for (b, p) in ptrs[..n_act].iter().enumerate() {
+                            let gb = &out_i8[b];
+                            let ub = &out_i8_b[b];
+                            let mb = unsafe { std::slice::from_raw_parts_mut(p.mid_buf.add(ff_r0), row_len) };
+                            for i in 0..row_len {
+                                let g_act = model.silu_lut[(gb[i] as i32 + 128) as usize] as i32;
+                                mb[i] = clamp_i8_i64(((g_act * (ub[i] as i32)) >> 7) as i64);
+                            }
                         }
                     }
                     barrier.wait();
@@ -1585,16 +1652,19 @@ fn decode_batch_with_model(
                 }
                 barrier.wait();
             }
+            was_cancelled
         };
 
         if workers == 1 {
-            worker_loop(0);
+            cancelled = worker_loop(0, on_progress);
         } else {
-            std::thread::scope(|scope| {
+            cancelled = std::thread::scope(|scope| {
                 for tid in 1..workers {
-                    scope.spawn(move || worker_loop(tid));
+                    scope.spawn(move || {
+                        let _ = worker_loop(tid, None);
+                    });
                 }
-                worker_loop(0);
+                worker_loop(0, on_progress)
             });
         }
 
@@ -1606,7 +1676,11 @@ fn decode_batch_with_model(
         .enumerate()
         .map(|(i, slot)| {
             slot.unwrap_or_else(|| {
-                Err(CodecError::Decompress(format!("missing batched decode output {i}")))
+                if cancelled {
+                    Err(CodecError::Cancelled)
+                } else {
+                    Err(CodecError::Decompress(format!("missing batched decode output {i}")))
+                }
             })
         })
         .collect()
@@ -1738,6 +1812,18 @@ impl IlogsIntCodec {
         batch_size: usize,
         max_threads: usize,
     ) -> Vec<Result<(Vec<u8>, usize), CodecError>> {
+        self.decode_batch_sync_with_progress(items, manifest_id, batch_size, max_threads, None)
+    }
+
+    /// Progress- and cancellation-aware counterpart to `decode_batch_sync`.
+    pub fn decode_batch_sync_with_progress(
+        &self,
+        items: &[(Bytes, u32)],
+        manifest_id: u64,
+        batch_size: usize,
+        max_threads: usize,
+        on_progress: Option<&mut dyn FnMut(DecodeProgress) -> bool>,
+    ) -> Vec<Result<(Vec<u8>, usize), CodecError>> {
         let (model, expected_id) = match self.resolve_model() {
             Ok(pair) => pair,
             Err(err) => {
@@ -1757,7 +1843,7 @@ impl IlogsIntCodec {
                 })
                 .collect();
         }
-        decode_batch_with_model(&model, items, batch_size, max_threads)
+        decode_batch_with_model(&model, items, batch_size, max_threads, on_progress)
     }
 }
 
@@ -1781,6 +1867,28 @@ impl ColdCodec for IlogsIntCodec {
     ) -> Option<Vec<Result<Bytes, CodecError>>> {
         let out = self
             .decode_batch_sync(items, manifest_id, batch_size, max_threads)
+            .into_iter()
+            .map(|r| r.map(|(bytes, _skipped)| Bytes::from(bytes)))
+            .collect();
+        Some(out)
+    }
+
+    fn unpack_batch_sync_with_progress(
+        &self,
+        items: &[(Bytes, u32)],
+        manifest_id: u64,
+        batch_size: usize,
+        max_threads: usize,
+        on_progress: &mut dyn FnMut(DecodeProgress) -> bool,
+    ) -> Option<Vec<Result<Bytes, CodecError>>> {
+        let out = self
+            .decode_batch_sync_with_progress(
+                items,
+                manifest_id,
+                batch_size,
+                max_threads,
+                Some(on_progress),
+            )
             .into_iter()
             .map(|r| r.map(|(bytes, _skipped)| Bytes::from(bytes)))
             .collect();
@@ -2085,5 +2193,29 @@ mod tests {
         for (i, r) in bat_out.into_iter().enumerate() {
             assert_eq!(r.unwrap(), ref_out[i], "hd=64 end-to-end batch mismatch ch{i}");
         }
+
+        // Verify progress callback reports exact totals and cooperative cancellation stops cleanly.
+        let mut seen = Vec::new();
+        let mut cb = |p: DecodeProgress| {
+            seen.push(p);
+            true
+        };
+        let done = codec_hd64.decode_batch_sync_with_progress(&items, 0x5678, 4, 4, Some(&mut cb));
+        assert!(done.iter().all(|r| r.is_ok()));
+        assert!(!seen.is_empty());
+        let last = *seen.last().unwrap();
+        assert_eq!(last.items_done, items.len());
+        assert_eq!(last.items_total, items.len());
+        assert_eq!(last.tokens_done, last.tokens_total);
+        assert!(seen.windows(2).all(|w| w[0].tokens_done <= w[1].tokens_done));
+
+        let mut calls = 0usize;
+        let mut cancel_cb = |_p: DecodeProgress| {
+            calls += 1;
+            calls < 2
+        };
+        let cancelled =
+            codec_hd64.decode_batch_sync_with_progress(&items, 0x5678, 2, 4, Some(&mut cancel_cb));
+        assert!(cancelled.iter().any(|r| matches!(r, Err(CodecError::Cancelled))));
     }
 }

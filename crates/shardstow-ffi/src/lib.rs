@@ -15,8 +15,9 @@ use std::task::{Context, Poll, Waker};
 use futures_util::Stream;
 use shardstow_codecs::{build_registry_from_files, build_registry_with_root};
 use shardstow_core::{
-    export_book_parallel_path, export_book_parallel_shared, Catalog, ChapterCache, ChapterKey,
-    CodecRegistry, ExportFormat, MediaPack, SharedVaultReader, VerifiedChapterStream,
+    export_book_parallel_shared_batched_with_progress, Catalog, ChapterCache, ChapterKey,
+    CodecRegistry, ExportFormat, ExportProgress, MediaPack, SharedVaultReader,
+    VerifiedChapterStream, DEFAULT_DECODE_BATCH_SIZE,
 };
 
 static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
@@ -307,6 +308,21 @@ impl ShardstowHandle {
         fmt: &str,
         out_dir: impl AsRef<Path>,
     ) -> Result<String, String> {
+        self.export_book_path_with_progress(book_id, fmt, out_dir, |_| true)
+    }
+
+    /// Progress- and cancellation-aware single-book exporter (invokes `on_progress` solely on the
+    /// calling thread so JNI callers can safely report status and cancel mid-book).
+    pub fn export_book_path_with_progress<F>(
+        &self,
+        book_id: u64,
+        fmt: &str,
+        out_dir: impl AsRef<Path>,
+        mut on_progress: F,
+    ) -> Result<String, String>
+    where
+        F: FnMut(ExportProgress) -> bool,
+    {
         let format = match fmt.to_ascii_lowercase().as_str() {
             "md" | "markdown" => ExportFormat::Markdown,
             "epub" => ExportFormat::Epub,
@@ -314,36 +330,42 @@ impl ShardstowHandle {
         };
         let res = match (&self.vault, &self.media) {
             (VaultSource::RootDir(root), MediaSource::Path(media_path)) => {
-                let vault_path = root.join("vault.nlib");
+                let vault = SharedVaultReader::open_path(&root.join("vault.nlib"))
+                    .map_err(|e| e.to_string())?;
                 let mf = File::open(media_path).map_err(|e| e.to_string())?;
                 let mut pack = MediaPack::open(mf).map_err(|e| e.to_string())?;
-                export_book_parallel_path(
+                export_book_parallel_shared_batched_with_progress(
                     &self.catalog,
-                    &vault_path,
+                    &vault,
                     &self.registry,
                     Some(&mut pack),
                     book_id,
                     format,
                     out_dir.as_ref(),
                     4,
+                    DEFAULT_DECODE_BATCH_SIZE,
+                    &mut on_progress,
                 )
             }
             (VaultSource::RootDir(root), _) => {
-                let vault_path = root.join("vault.nlib");
-                export_book_parallel_path::<Cursor<&'static [u8]>>(
+                let vault = SharedVaultReader::open_path(&root.join("vault.nlib"))
+                    .map_err(|e| e.to_string())?;
+                export_book_parallel_shared_batched_with_progress::<Cursor<&'static [u8]>>(
                     &self.catalog,
-                    &vault_path,
+                    &vault,
                     &self.registry,
                     None,
                     book_id,
                     format,
                     out_dir.as_ref(),
                     4,
+                    DEFAULT_DECODE_BATCH_SIZE,
+                    &mut on_progress,
                 )
             }
             (VaultSource::SharedFd(shared), MediaSource::Pack(pack_mutex)) => {
                 let mut guard = pack_mutex.lock().unwrap();
-                export_book_parallel_shared(
+                export_book_parallel_shared_batched_with_progress(
                     &self.catalog,
                     shared,
                     &self.registry,
@@ -352,10 +374,12 @@ impl ShardstowHandle {
                     format,
                     out_dir.as_ref(),
                     4,
+                    DEFAULT_DECODE_BATCH_SIZE,
+                    &mut on_progress,
                 )
             }
             (VaultSource::SharedFd(shared), _) => {
-                export_book_parallel_shared::<Cursor<&'static [u8]>>(
+                export_book_parallel_shared_batched_with_progress::<Cursor<&'static [u8]>>(
                     &self.catalog,
                     shared,
                     &self.registry,
@@ -364,6 +388,8 @@ impl ShardstowHandle {
                     format,
                     out_dir.as_ref(),
                     4,
+                    DEFAULT_DECODE_BATCH_SIZE,
+                    &mut on_progress,
                 )
             }
         };
@@ -702,6 +728,65 @@ mod jni_bridge {
         };
         let h = unsafe { &*(handle as *const ShardstowHandle) };
         match h.export_book_path(book_id as u64, &f, o) {
+            Ok(s) => to_jstring(&env, &s),
+            Err(e) => {
+                set_last_error(e);
+                ptr::null_mut()
+            }
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_shardstow_app_NativeBridge_nativeExportBookProgress(
+        mut env: JNIEnv<'_>,
+        _class: JClass<'_>,
+        handle: jlong,
+        book_id: jlong,
+        fmt: JString<'_>,
+        out_dir: JString<'_>,
+        callback: jni::objects::JObject<'_>,
+    ) -> jstring {
+        if handle == 0 {
+            return ptr::null_mut();
+        }
+        let f = match get_str(&mut env, &fmt) {
+            Ok(s) => s,
+            Err(e) => {
+                set_last_error(e);
+                return ptr::null_mut();
+            }
+        };
+        let o = match get_str(&mut env, &out_dir) {
+            Ok(s) => s,
+            Err(e) => {
+                set_last_error(e);
+                return ptr::null_mut();
+            }
+        };
+        let h = unsafe { &*(handle as *const ShardstowHandle) };
+        let res = h.export_book_path_with_progress(book_id as u64, &f, o, |p| {
+            if callback.is_null() {
+                return true;
+            }
+            match env.call_method(
+                &callback,
+                "onProgress",
+                "(IIJJ)Z",
+                &[
+                    (p.chapters_done as jint).into(),
+                    (p.chapters_total as jint).into(),
+                    (p.tokens_done as jlong).into(),
+                    (p.tokens_total as jlong).into(),
+                ],
+            ) {
+                Ok(val) => val.z().unwrap_or(true),
+                Err(_) => {
+                    let _ = env.exception_clear();
+                    false
+                }
+            }
+        });
+        match res {
             Ok(s) => to_jstring(&env, &s),
             Err(e) => {
                 set_last_error(e);

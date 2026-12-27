@@ -1050,7 +1050,213 @@ pub fn attn_weighted_v_i8(
             return unsafe { attn_weighted_v_avx2(scores, mx, exp_lut, v_mat, hd, acc_v) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if hd == 64 {
+            return unsafe { attn_weighted_v_hd64_neon(scores, mx, exp_lut, v_mat, acc_v) };
+        }
+        if hd % 8 == 0 {
+            return unsafe { attn_weighted_v_neon(scores, mx, exp_lut, v_mat, hd, acc_v) };
+        }
+    }
     attn_weighted_v_scalar(scores, mx, exp_lut, v_mat, hd, acc_v)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn attn_weighted_v_tile32_neon(
+    scores: &[i64],
+    mx: i64,
+    exp_lut: &[u32; 256],
+    v_mat: &[i8],
+    hd: usize,
+    col_off: usize,
+    acc_v: &mut [i64],
+    count_sum: bool,
+) -> i64 {
+    use std::arch::aarch64::*;
+    let mut a0 = vdupq_n_s64(0);
+    let mut a1 = vdupq_n_s64(0);
+    let mut a2 = vdupq_n_s64(0);
+    let mut a3 = vdupq_n_s64(0);
+    let mut a4 = vdupq_n_s64(0);
+    let mut a5 = vdupq_n_s64(0);
+    let mut a6 = vdupq_n_s64(0);
+    let mut a7 = vdupq_n_s64(0);
+    let mut a8 = vdupq_n_s64(0);
+    let mut a9 = vdupq_n_s64(0);
+    let mut a10 = vdupq_n_s64(0);
+    let mut a11 = vdupq_n_s64(0);
+    let mut a12 = vdupq_n_s64(0);
+    let mut a13 = vdupq_n_s64(0);
+    let mut a14 = vdupq_n_s64(0);
+    let mut a15 = vdupq_n_s64(0);
+
+    let mut sum_w = 0i64;
+    let vp = v_mat.as_ptr();
+    let ap = acc_v.as_mut_ptr().add(col_off);
+    for (j, &sc) in scores.iter().enumerate() {
+        let d = (mx - sc).clamp(0, 255) as usize;
+        let wu = exp_lut[d];
+        let w = wu as i64;
+        if count_sum {
+            sum_w += w;
+        }
+        if wu == 0 {
+            continue;
+        }
+        let row = vp.add(j * hd + col_off);
+        if wu > i32::MAX as u32 {
+            // Exact i64 fallback for extreme LUT entries exceeding signed i32 range.
+            vst1q_s64(ap, a0);
+            vst1q_s64(ap.add(2), a1);
+            vst1q_s64(ap.add(4), a2);
+            vst1q_s64(ap.add(6), a3);
+            vst1q_s64(ap.add(8), a4);
+            vst1q_s64(ap.add(10), a5);
+            vst1q_s64(ap.add(12), a6);
+            vst1q_s64(ap.add(14), a7);
+            vst1q_s64(ap.add(16), a8);
+            vst1q_s64(ap.add(18), a9);
+            vst1q_s64(ap.add(20), a10);
+            vst1q_s64(ap.add(22), a11);
+            vst1q_s64(ap.add(24), a12);
+            vst1q_s64(ap.add(26), a13);
+            vst1q_s64(ap.add(28), a14);
+            vst1q_s64(ap.add(30), a15);
+            for di in 0..32 {
+                *ap.add(di) += w * (*row.add(di) as i64);
+            }
+            a0 = vld1q_s64(ap);
+            a1 = vld1q_s64(ap.add(2));
+            a2 = vld1q_s64(ap.add(4));
+            a3 = vld1q_s64(ap.add(6));
+            a4 = vld1q_s64(ap.add(8));
+            a5 = vld1q_s64(ap.add(10));
+            a6 = vld1q_s64(ap.add(12));
+            a7 = vld1q_s64(ap.add(14));
+            a8 = vld1q_s64(ap.add(16));
+            a9 = vld1q_s64(ap.add(18));
+            a10 = vld1q_s64(ap.add(20));
+            a11 = vld1q_s64(ap.add(22));
+            a12 = vld1q_s64(ap.add(24));
+            a13 = vld1q_s64(ap.add(26));
+            a14 = vld1q_s64(ap.add(28));
+            a15 = vld1q_s64(ap.add(30));
+            continue;
+        }
+        let wv = vdup_n_s32(wu as i32);
+        let q0 = vmovl_s8(vld1_s8(row));
+        let q0l = vmovl_s16(vget_low_s16(q0));
+        let q0h = vmovl_s16(vget_high_s16(q0));
+        a0 = vmlal_s32(a0, wv, vget_low_s32(q0l));
+        a1 = vmlal_s32(a1, wv, vget_high_s32(q0l));
+        a2 = vmlal_s32(a2, wv, vget_low_s32(q0h));
+        a3 = vmlal_s32(a3, wv, vget_high_s32(q0h));
+
+        let q1 = vmovl_s8(vld1_s8(row.add(8)));
+        let q1l = vmovl_s16(vget_low_s16(q1));
+        let q1h = vmovl_s16(vget_high_s16(q1));
+        a4 = vmlal_s32(a4, wv, vget_low_s32(q1l));
+        a5 = vmlal_s32(a5, wv, vget_high_s32(q1l));
+        a6 = vmlal_s32(a6, wv, vget_low_s32(q1h));
+        a7 = vmlal_s32(a7, wv, vget_high_s32(q1h));
+
+        let q2 = vmovl_s8(vld1_s8(row.add(16)));
+        let q2l = vmovl_s16(vget_low_s16(q2));
+        let q2h = vmovl_s16(vget_high_s16(q2));
+        a8 = vmlal_s32(a8, wv, vget_low_s32(q2l));
+        a9 = vmlal_s32(a9, wv, vget_high_s32(q2l));
+        a10 = vmlal_s32(a10, wv, vget_low_s32(q2h));
+        a11 = vmlal_s32(a11, wv, vget_high_s32(q2h));
+
+        let q3 = vmovl_s8(vld1_s8(row.add(24)));
+        let q3l = vmovl_s16(vget_low_s16(q3));
+        let q3h = vmovl_s16(vget_high_s16(q3));
+        a12 = vmlal_s32(a12, wv, vget_low_s32(q3l));
+        a13 = vmlal_s32(a13, wv, vget_high_s32(q3l));
+        a14 = vmlal_s32(a14, wv, vget_low_s32(q3h));
+        a15 = vmlal_s32(a15, wv, vget_high_s32(q3h));
+    }
+    vst1q_s64(ap, a0);
+    vst1q_s64(ap.add(2), a1);
+    vst1q_s64(ap.add(4), a2);
+    vst1q_s64(ap.add(6), a3);
+    vst1q_s64(ap.add(8), a4);
+    vst1q_s64(ap.add(10), a5);
+    vst1q_s64(ap.add(12), a6);
+    vst1q_s64(ap.add(14), a7);
+    vst1q_s64(ap.add(16), a8);
+    vst1q_s64(ap.add(18), a9);
+    vst1q_s64(ap.add(20), a10);
+    vst1q_s64(ap.add(22), a11);
+    vst1q_s64(ap.add(24), a12);
+    vst1q_s64(ap.add(26), a13);
+    vst1q_s64(ap.add(28), a14);
+    vst1q_s64(ap.add(30), a15);
+    sum_w
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn attn_weighted_v_hd64_neon(
+    scores: &[i64],
+    mx: i64,
+    exp_lut: &[u32; 256],
+    v_mat: &[i8],
+    acc_v: &mut [i64],
+) -> i64 {
+    let sum_w = attn_weighted_v_tile32_neon(scores, mx, exp_lut, v_mat, 64, 0, acc_v, true);
+    let _ = attn_weighted_v_tile32_neon(scores, mx, exp_lut, v_mat, 64, 32, acc_v, false);
+    sum_w
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn attn_weighted_v_neon(
+    scores: &[i64],
+    mx: i64,
+    exp_lut: &[u32; 256],
+    v_mat: &[i8],
+    hd: usize,
+    acc_v: &mut [i64],
+) -> i64 {
+    use std::arch::aarch64::*;
+    acc_v.fill(0);
+    let mut sum_w = 0i64;
+    let vp = v_mat.as_ptr();
+    let ap = acc_v.as_mut_ptr();
+    for (j, &sc) in scores.iter().enumerate() {
+        let d = (mx - sc).clamp(0, 255) as usize;
+        let wu = exp_lut[d];
+        let w = wu as i64;
+        sum_w += w;
+        if wu == 0 {
+            continue;
+        }
+        let row = vp.add(j * hd);
+        if wu > i32::MAX as u32 {
+            for di in 0..hd {
+                *ap.add(di) += w * (*row.add(di) as i64);
+            }
+            continue;
+        }
+        let wv = vdup_n_s32(wu as i32);
+        let mut di = 0usize;
+        while di + 8 <= hd {
+            let q = vmovl_s8(vld1_s8(row.add(di)));
+            let ql = vmovl_s16(vget_low_s16(q));
+            let qh = vmovl_s16(vget_high_s16(q));
+            let o0 = vmlal_s32(vld1q_s64(ap.add(di)), wv, vget_low_s32(ql));
+            let o1 = vmlal_s32(vld1q_s64(ap.add(di + 2)), wv, vget_high_s32(ql));
+            let o2 = vmlal_s32(vld1q_s64(ap.add(di + 4)), wv, vget_low_s32(qh));
+            let o3 = vmlal_s32(vld1q_s64(ap.add(di + 6)), wv, vget_high_s32(qh));
+            vst1q_s64(ap.add(di), o0);
+            vst1q_s64(ap.add(di + 2), o1);
+            vst1q_s64(ap.add(di + 4), o2);
+            vst1q_s64(ap.add(di + 6), o3);
+            di += 8;
+        }
+    }
+    sum_w
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2088,6 +2294,96 @@ unsafe fn dot_i8_x2_neon_sdot(x0: &[i8], x1: &[i8], w: &[i8]) -> [i32; 2] {
     [s0, s1]
 }
 
+/// Dual-row 4-lane ARMv8.2-A SDOT kernel sharing 4 input loads across 2 sequential weight rows
+/// with 8 independent `int32x4_t` accumulators to hide SDOT latency on Cortex-X1/A78.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn dot_i8_2x4_neon_sdot(
+    x0: &[i8],
+    x1: &[i8],
+    x2: &[i8],
+    x3: &[i8],
+    w0: &[i8],
+    w1: &[i8],
+) -> [[i32; 4]; 2] {
+    use std::arch::aarch64::*;
+    use std::arch::asm;
+    let len = w0.len();
+    let mut a00 = vdupq_n_s32(0);
+    let mut a01 = vdupq_n_s32(0);
+    let mut a02 = vdupq_n_s32(0);
+    let mut a03 = vdupq_n_s32(0);
+    let mut a10 = vdupq_n_s32(0);
+    let mut a11 = vdupq_n_s32(0);
+    let mut a12 = vdupq_n_s32(0);
+    let mut a13 = vdupq_n_s32(0);
+    let mut i = 0usize;
+    while i + 16 <= len {
+        let vx0 = vld1q_s8(x0.as_ptr().add(i));
+        let vx1 = vld1q_s8(x1.as_ptr().add(i));
+        let vx2 = vld1q_s8(x2.as_ptr().add(i));
+        let vx3 = vld1q_s8(x3.as_ptr().add(i));
+        let vw0 = vld1q_s8(w0.as_ptr().add(i));
+        let vw1 = vld1q_s8(w1.as_ptr().add(i));
+        asm!(
+            "sdot {a00:v}.4s, {vx0:v}.16b, {vw0:v}.16b",
+            "sdot {a10:v}.4s, {vx0:v}.16b, {vw1:v}.16b",
+            "sdot {a01:v}.4s, {vx1:v}.16b, {vw0:v}.16b",
+            "sdot {a11:v}.4s, {vx1:v}.16b, {vw1:v}.16b",
+            "sdot {a02:v}.4s, {vx2:v}.16b, {vw0:v}.16b",
+            "sdot {a12:v}.4s, {vx2:v}.16b, {vw1:v}.16b",
+            "sdot {a03:v}.4s, {vx3:v}.16b, {vw0:v}.16b",
+            "sdot {a13:v}.4s, {vx3:v}.16b, {vw1:v}.16b",
+            a00 = inout(vreg) a00,
+            a01 = inout(vreg) a01,
+            a02 = inout(vreg) a02,
+            a03 = inout(vreg) a03,
+            a10 = inout(vreg) a10,
+            a11 = inout(vreg) a11,
+            a12 = inout(vreg) a12,
+            a13 = inout(vreg) a13,
+            vx0 = in(vreg) vx0,
+            vx1 = in(vreg) vx1,
+            vx2 = in(vreg) vx2,
+            vx3 = in(vreg) vx3,
+            vw0 = in(vreg) vw0,
+            vw1 = in(vreg) vw1,
+            options(pure, nomem, nostack),
+        );
+        i += 16;
+    }
+    let mut s0 = [
+        vaddvq_s32(a00),
+        vaddvq_s32(a01),
+        vaddvq_s32(a02),
+        vaddvq_s32(a03),
+    ];
+    let mut s1 = [
+        vaddvq_s32(a10),
+        vaddvq_s32(a11),
+        vaddvq_s32(a12),
+        vaddvq_s32(a13),
+    ];
+    while i < len {
+        let wi0 = w0[i] as i32;
+        let wi1 = w1[i] as i32;
+        let b0 = x0[i] as i32;
+        let b1 = x1[i] as i32;
+        let b2 = x2[i] as i32;
+        let b3 = x3[i] as i32;
+        s0[0] = s0[0].wrapping_add(b0 * wi0);
+        s0[1] = s0[1].wrapping_add(b1 * wi0);
+        s0[2] = s0[2].wrapping_add(b2 * wi0);
+        s0[3] = s0[3].wrapping_add(b3 * wi0);
+        s1[0] = s1[0].wrapping_add(b0 * wi1);
+        s1[1] = s1[1].wrapping_add(b1 * wi1);
+        s1[2] = s1[2].wrapping_add(b2 * wi1);
+        s1[3] = s1[3].wrapping_add(b3 * wi1);
+        i += 1;
+    }
+    [s0, s1]
+}
+
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "dotprod")]
 unsafe fn dot_i8_batch_multi_neon_sdot(xs: &[&[i8]], w: &[i8], outs: &mut [&mut [i32]]) {
@@ -2096,12 +2392,27 @@ unsafe fn dot_i8_batch_multi_neon_sdot(xs: &[&[i8]], w: &[i8], outs: &mut [&mut 
     let out_len = outs[0].len();
     if k == 4 {
         let (x0, x1, x2, x3) = (xs[0], xs[1], xs[2], xs[3]);
-        for r in 0..out_len {
+        let mut r = 0usize;
+        while r + 2 <= out_len {
+            let acc = dot_i8_2x4_neon_sdot(
+                x0,
+                x1,
+                x2,
+                x3,
+                &w[r * d..(r + 1) * d],
+                &w[(r + 1) * d..(r + 2) * d],
+            );
+            for j in 0..4 {
+                outs[j][r] = acc[0][j];
+                outs[j][r + 1] = acc[1][j];
+            }
+            r += 2;
+        }
+        if r < out_len {
             let acc = dot_i8_x4_neon_sdot(x0, x1, x2, x3, &w[r * d..(r + 1) * d]);
-            outs[0][r] = acc[0];
-            outs[1][r] = acc[1];
-            outs[2][r] = acc[2];
-            outs[3][r] = acc[3];
+            for j in 0..4 {
+                outs[j][r] = acc[j];
+            }
         }
         return;
     }
@@ -2145,6 +2456,38 @@ unsafe fn linear_i8_requant_multi_neon_sdot(
     let k = xs.len();
     let d = xs[0].len();
     let out_len = outs[0].len();
+    if k == 4 {
+        let (x0, x1, x2, x3) = (xs[0], xs[1], xs[2], xs[3]);
+        let mut r = 0usize;
+        while r + 2 <= out_len {
+            let acc = dot_i8_2x4_neon_sdot(
+                x0,
+                x1,
+                x2,
+                x3,
+                &w[r * d..(r + 1) * d],
+                &w[(r + 1) * d..(r + 2) * d],
+            );
+            let (m0, s0) = (m[r], sh[r]);
+            let rnd0 = if s0 > 0 { 1i64 << (s0 - 1) } else { 0 };
+            let (m1, s1) = (m[r + 1], sh[r + 1]);
+            let rnd1 = if s1 > 0 { 1i64 << (s1 - 1) } else { 0 };
+            for j in 0..4 {
+                outs[j][r] = requant_i8(acc[0][j], m0, s0, rnd0);
+                outs[j][r + 1] = requant_i8(acc[1][j], m1, s1, rnd1);
+            }
+            r += 2;
+        }
+        if r < out_len {
+            let acc = dot_i8_x4_neon_sdot(x0, x1, x2, x3, &w[r * d..(r + 1) * d]);
+            let (mr, s) = (m[r], sh[r]);
+            let rnd = if s > 0 { 1i64 << (s - 1) } else { 0 };
+            for j in 0..4 {
+                outs[j][r] = requant_i8(acc[j], mr, s, rnd);
+            }
+        }
+        return;
+    }
     for r in 0..out_len {
         let w_row = &w[r * d..(r + 1) * d];
         let mr = m[r];
@@ -2188,6 +2531,38 @@ unsafe fn linear_i16_requant_multi_neon_sdot(
     let k = xs.len();
     let d = xs[0].len();
     let out_len = outs[0].len();
+    if k == 4 {
+        let (x0, x1, x2, x3) = (xs[0], xs[1], xs[2], xs[3]);
+        let mut r = 0usize;
+        while r + 2 <= out_len {
+            let acc = dot_i8_2x4_neon_sdot(
+                x0,
+                x1,
+                x2,
+                x3,
+                &w[r * d..(r + 1) * d],
+                &w[(r + 1) * d..(r + 2) * d],
+            );
+            let (m0, s0) = (m[r], sh[r]);
+            let rnd0 = if s0 > 0 { 1i64 << (s0 - 1) } else { 0 };
+            let (m1, s1) = (m[r + 1], sh[r + 1]);
+            let rnd1 = if s1 > 0 { 1i64 << (s1 - 1) } else { 0 };
+            for j in 0..4 {
+                outs[j][r] = requant_i16(acc[0][j], m0, s0, rnd0);
+                outs[j][r + 1] = requant_i16(acc[1][j], m1, s1, rnd1);
+            }
+            r += 2;
+        }
+        if r < out_len {
+            let acc = dot_i8_x4_neon_sdot(x0, x1, x2, x3, &w[r * d..(r + 1) * d]);
+            let (mr, s) = (m[r], sh[r]);
+            let rnd = if s > 0 { 1i64 << (s - 1) } else { 0 };
+            for j in 0..4 {
+                outs[j][r] = requant_i16(acc[j], mr, s, rnd);
+            }
+        }
+        return;
+    }
     for r in 0..out_len {
         let w_row = &w[r * d..(r + 1) * d];
         let mr = m[r];

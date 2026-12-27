@@ -15,6 +15,10 @@ public final class NativeBridge {
         void onError(String message);
     }
 
+    public interface ExportCallback {
+        boolean onProgress(int chaptersDone, int chaptersTotal, long tokensDone, long tokensTotal);
+    }
+
     public static native long nativeOpenVault(String rootDir);
     public static native long nativeOpenVaultFds(
             int catalogFd,
@@ -33,5 +37,6 @@ public final class NativeBridge {
     public static native String nativeChaptersJson(long handle, long bookId);
     public static native boolean nativeReadChapterStream(long handle, long bookId, int chapterIndex, ChunkCallback callback);
     public static native String nativeExportBook(long handle, long bookId, String fmt, String outDir);
+    public static native String nativeExportBookProgress(long handle, long bookId, String fmt, String outDir, ExportCallback callback);
     public static native void nativeClose(long handle);
 }

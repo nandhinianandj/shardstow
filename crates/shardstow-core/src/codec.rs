@@ -11,6 +11,15 @@ use crate::frame::CodecId;
 
 pub type BoxStream<'a, T> = Pin<Box<dyn Stream<Item = T> + Send + 'a>>;
 
+/// Progress snapshot reported during batched synchronous decoding.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DecodeProgress {
+    pub items_done: usize,
+    pub items_total: usize,
+    pub tokens_done: u64,
+    pub tokens_total: u64,
+}
+
 /// Streaming codec contract per Spec v1.0 Section 4.3.
 ///
 /// Reader binaries stay strictly decompression-only where appropriate and never require CUDA.
@@ -40,6 +49,19 @@ pub trait ColdCodec: Send + Sync {
         _max_threads: usize,
     ) -> Option<Vec<Result<Bytes, CodecError>>> {
         None
+    }
+    /// Optional cross-frame batched synchronous decode with live progress and cooperative cancellation.
+    ///
+    /// Returning `false` from `on_progress` requests immediate cancellation of the batch.
+    fn unpack_batch_sync_with_progress(
+        &self,
+        items: &[(Bytes, u32)],
+        manifest_id: u64,
+        batch_size: usize,
+        max_threads: usize,
+        _on_progress: &mut dyn FnMut(DecodeProgress) -> bool,
+    ) -> Option<Vec<Result<Bytes, CodecError>>> {
+        self.unpack_batch_sync(items, manifest_id, batch_size, max_threads)
     }
 }
 

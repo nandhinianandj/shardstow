@@ -475,6 +475,60 @@
         "book18_epub_13ch_v010_b4": 13957,
         "all_sha256_match": true
       },
+      "phone_exynos2100_sdot_4core_batched_b4": {
+        "device": "Samsung SM-G990E (Exynos 2100: 1xX1 + 3xA78 + 4xA55, asimddp, Android 16)",
+        "saf_open_zero_copy_ms": {
+          "first": 574,
+          "relaunch": 495,
+          "after_update": 382,
+          "warm": 181
+        },
+        "browse_50_ms": 2,
+        "catalog_v2_search_ms": {
+          "cold_dune": 13,
+          "relaunch_dune": 8,
+          "warm_empty": 1,
+          "warm_ursula": 2,
+          "warm_heinlein": 5,
+          "warm_asimov": 5
+        },
+        "stream_book578_ch17_20033c": {
+          "ttfb_ms": 261,
+          "total_ms": 46674
+        },
+        "export_book3702_1ch_epub_cli_ms": 960,
+        "export_book2_13ch_262kb_epub_cli_ms": 95900,
+        "export_book2_13ch_taskset_f0_ms": 104010,
+        "export_book2_content_sha256": "852c66a2bb89c011e6baaead0b91010391d4b800d2b867a8a616410ba157938a",
+        "export_book2_matches_x86_64_host": true,
+        "export_book4544_24ch_462kb_epub_apk_ms": 171236,
+        "export_book4544_size_bytes": 191517,
+        "export_book4544_kbps": 2.7,
+        "export_book4544_note": "In-app SAF export with attn_weighted_v_hd64_neon + dot_i8_2x4_neon_sdot; ended cool (AP 35.5C, SKIN 35.2C).",
+        "host_ryzen9_export_book4544_ms": 21839,
+        "host_ryzen9_export_book2_ms": 13740,
+        "host_ryzen9_export_book4127_ms": 22229,
+        "export_book4127_pre_fix_note": "Old SpinBarrier (65536 spins + yield_now) hit 80% sys thrashing when cpu4 throttled to 533MHz (SKIN 38.1C status 1), burning >22.5 CPU-min unfinished."
+      },
+      "x86_64_book4544_batch_thread_sweep": {
+        "cpu": "AMD Ryzen 9 8945HS (8C/16T, 16 MiB L3, AVX-512 VNNI)",
+        "book_id": 4544,
+        "chapters": 24,
+        "raw_bytes": 434897,
+        "all_bit_exact": true,
+        "barrier": "adaptive short-spin + Condvar park, fused gate+up+silu (8 fewer barriers/token)",
+        "results": {
+          "B4_T1": {"sec": 65.017, "kbps": 6.53},
+          "B4_T2": {"sec": 33.239, "kbps": 12.78},
+          "B4_T4": {"sec": 21.303, "kbps": 19.94},
+          "B4_T8": {"sec": 20.241, "kbps": 20.98},
+          "B8_T4": {"sec": 18.583, "kbps": 22.85},
+          "B8_T8": {"sec": 15.856, "kbps": 26.79},
+          "B12_T8": {"sec": 15.596, "kbps": 27.23},
+          "B16_T8": {"sec": 14.529, "kbps": 29.23},
+          "B24_T8": {"sec": 14.032, "kbps": 30.27}
+        }
+      },
       "eval_full_syncthing": {
         "books": 5676,
         "chapters": 172748,

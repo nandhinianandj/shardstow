@@ -17,6 +17,7 @@
 
 # Local test bundles
 /dist/
+/demo_vault/
 
 # OS / editor artifacts
 .DS_Store

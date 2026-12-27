@@ -4,7 +4,26 @@
 
 ShardStow packs large EPUB/PDF/MOBI/TXT libraries onto commodity USB drives using deterministic integer-only neural compression (`PLM1`/`PLM2` + 24-bit integer CDF arithmetic coding + online 1–4-gram skipping), sub-5 ms metadata-only search (`catalog.redb` v2), progressive chapter streaming, and standalone `.md`/`.epub` single-book checkout.
 
-> **Current tag:** `v0.0.14` (`7f629ab`) · **Authoritative spec:** [`shardstow_technical_specification_v1_0.md`](shardstow_technical_specification_v1_0.md) · **Engineering constraints:** [`CONSTRAINTS.md`](CONSTRAINTS.md)
+> **Current tag:** `v0.0.17` · **Authoritative spec:** [`shardstow_technical_specification_v1_0.md`](shardstow_technical_specification_v1_0.md) · **Engineering constraints:** [`CONSTRAINTS.md`](CONSTRAINTS.md)
+
+---
+
+## Try It in 30 Seconds
+
+No third-party books are bundled in this repository. [`scripts/fetch-demo.sh`](scripts/fetch-demo.sh) downloads 4 public-domain Project Gutenberg no-images EPUBs (*Frankenstein*, *The Time Machine*, *Flatland*, and Einstein's *Relativity*) directly to your local `demo_vault/` directory (gitignored), ingests them into canonical Markdown, packs an `.nlib` vault, searches, exports `.epub` and `.md`, and verifies every frame's CRC32:
+
+```bash
+# Auto-detects local PLM weights (falls back cleanly to CPU-only zstd-dict)
+./scripts/fetch-demo.sh
+
+# Force zero-GPU / zero-PyTorch CPU-only zstd-dict mode
+./scripts/fetch-demo.sh --mode zstd
+
+# Pack with local neural PLM weights (routes fiction -> v6, Relativity -> stem when both exist)
+./scripts/fetch-demo.sh --mode plm
+# or point at a custom exported model directory:
+./scripts/fetch-demo.sh --mode plm --model-dir encoder/artifacts/plm-mixed-v6-41m-cal
+```
 
 ---
 

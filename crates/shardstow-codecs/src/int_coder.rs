@@ -418,14 +418,14 @@ pub fn dot_i8_scalar(a: &[i8], b: &[i8]) -> i32 {
 /// Exact integer addition is associative modulo `2^32`, so AVX2, NEON, and scalar produce
 /// bit-identical `i32` results across all platforms (Decision D3).
 pub fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(feature = "force-scalar")))]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: runtime feature check guarantees AVX2 availability.
             return unsafe { dot_i8_avx2(a, b) };
         }
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(feature = "force-scalar")))]
     {
         if std::arch::is_aarch64_feature_detected!("dotprod") {
             // SAFETY: runtime feature check guarantees ARMv8.2-A FEAT_DotProd (SDOT) support.
@@ -455,7 +455,7 @@ pub fn dot_i8_batch_scalar(x: &[i8], w: &[i8], out: &mut [i32]) {
 /// 4-core workloads (where 4-row strided AVX2/VNNI regressed 25–40% in Ryzen 9 benchmarks).
 #[inline]
 pub fn dot_i8_batch_i32(x: &[i8], w: &[i8], out: &mut [i32]) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(feature = "force-scalar")))]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: runtime check guarantees AVX2 support.
@@ -463,7 +463,7 @@ pub fn dot_i8_batch_i32(x: &[i8], w: &[i8], out: &mut [i32]) {
             return;
         }
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(feature = "force-scalar")))]
     {
         if std::arch::is_aarch64_feature_detected!("dotprod") {
             // SAFETY: runtime check guarantees ARMv8.2-A FEAT_DotProd (SDOT).
@@ -480,14 +480,14 @@ pub fn dot_i8_batch_i32(x: &[i8], w: &[i8], out: &mut [i32]) {
 /// Hoisted cross-ISA INT8 linear layer with per-channel `(m, sh)` requantization into `i8`.
 #[inline]
 pub fn linear_i8_requant(x: &[i8], w: &[i8], m: &[i64], sh: &[u8], out: &mut [i8]) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(feature = "force-scalar")))]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
             unsafe { linear_i8_requant_avx2(x, w, m, sh, out) };
             return;
         }
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(feature = "force-scalar")))]
     {
         if std::arch::is_aarch64_feature_detected!("dotprod") {
             unsafe { linear_i8_requant_neon_sdot(x, w, m, sh, out) };
@@ -506,14 +506,14 @@ pub fn linear_i8_requant(x: &[i8], w: &[i8], m: &[i64], sh: &[u8], out: &mut [i8
 /// Hoisted cross-ISA INT8 linear layer with per-channel `(m, sh)` requantization into `i16` (`PLM2`).
 #[inline]
 pub fn linear_i16_requant(x: &[i8], w: &[i8], m: &[i64], sh: &[u8], out: &mut [i16]) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(feature = "force-scalar")))]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
             unsafe { linear_i16_requant_avx2(x, w, m, sh, out) };
             return;
         }
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(feature = "force-scalar")))]
     {
         if std::arch::is_aarch64_feature_detected!("dotprod") {
             unsafe { linear_i16_requant_neon_sdot(x, w, m, sh, out) };
@@ -596,7 +596,7 @@ pub fn dot_i8_batch_multi_i32(xs: &[&[i8]], w: &[i8], outs: &mut [&mut [i32]]) {
         dot_i8_batch_i32(xs[0], w, outs[0]);
         return;
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(feature = "force-scalar")))]
     {
         if std::arch::is_x86_feature_detected!("avx512f")
             && std::arch::is_x86_feature_detected!("avx512bw")
@@ -610,7 +610,7 @@ pub fn dot_i8_batch_multi_i32(xs: &[&[i8]], w: &[i8], outs: &mut [&mut [i32]]) {
             return;
         }
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(feature = "force-scalar")))]
     {
         if std::arch::is_aarch64_feature_detected!("dotprod") {
             unsafe { dot_i8_batch_multi_neon_sdot(xs, w, outs) };
@@ -641,7 +641,7 @@ pub fn linear_i8_requant_multi(
         linear_i8_requant(xs[0], w, m, sh, outs[0]);
         return;
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(feature = "force-scalar")))]
     {
         if std::arch::is_x86_feature_detected!("avx512f")
             && std::arch::is_x86_feature_detected!("avx512bw")
@@ -655,7 +655,7 @@ pub fn linear_i8_requant_multi(
             return;
         }
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(feature = "force-scalar")))]
     {
         if std::arch::is_aarch64_feature_detected!("dotprod") {
             unsafe { linear_i8_requant_multi_neon_sdot(xs, w, m, sh, outs) };
@@ -706,7 +706,7 @@ pub fn linear_i16_requant_multi(
         linear_i16_requant(xs[0], w, m, sh, outs[0]);
         return;
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(feature = "force-scalar")))]
     {
         if std::arch::is_x86_feature_detected!("avx512f")
             && std::arch::is_x86_feature_detected!("avx512bw")
@@ -720,7 +720,7 @@ pub fn linear_i16_requant_multi(
             return;
         }
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(feature = "force-scalar")))]
     {
         if std::arch::is_aarch64_feature_detected!("dotprod") {
             unsafe { linear_i16_requant_multi_neon_sdot(xs, w, m, sh, outs) };
@@ -842,7 +842,7 @@ pub fn attn_scores_gqa_i8(
     if g == 0 || seq_len == 0 {
         return;
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(feature = "force-scalar")))]
     {
         if std::arch::is_x86_feature_detected!("avx512f")
             && std::arch::is_x86_feature_detected!("avx512bw")
@@ -856,7 +856,7 @@ pub fn attn_scores_gqa_i8(
             return;
         }
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(feature = "force-scalar")))]
     {
         if std::arch::is_aarch64_feature_detected!("dotprod") {
             unsafe { attn_scores_gqa_neon_sdot(qs, k_mat, hd, seq_len, attn_shift, scores_out, max_out) };
@@ -1038,7 +1038,7 @@ pub fn attn_weighted_v_i8(
     hd: usize,
     acc_v: &mut [i64],
 ) -> i64 {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(feature = "force-scalar")))]
     {
         if hd == 64
             && std::arch::is_x86_feature_detected!("avx512f")
@@ -1050,7 +1050,7 @@ pub fn attn_weighted_v_i8(
             return unsafe { attn_weighted_v_avx2(scores, mx, exp_lut, v_mat, hd, acc_v) };
         }
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(feature = "force-scalar")))]
     {
         if hd == 64 {
             return unsafe { attn_weighted_v_hd64_neon(scores, mx, exp_lut, v_mat, acc_v) };

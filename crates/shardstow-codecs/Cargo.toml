@@ -10,6 +10,7 @@ default = ["zstd-dict"]
 zstd-dict = ["dep:zstd"]
 codec-fot = ["zstd-dict"]
 codec-ilogs = []
+force-scalar = []
 full-cpu = ["zstd-dict", "codec-fot", "codec-ilogs"]
 
 [dependencies]
@@ -20,3 +21,6 @@ zstd = { workspace = true, optional = true }
 
 [build-dependencies]
 cc = "1"
+
+[dev-dependencies]
+sha2.workspace = true

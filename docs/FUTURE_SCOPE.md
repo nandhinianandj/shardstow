@@ -1,76 +1,67 @@
 # Future Scope of Work
 
-Baseline: **`v0.0.7`** (`a01eeb6`).  
+Baseline: **`v0.0.15`** (`98e25b9`, branch `hardcore` — `origin/HEAD`).  
 Authoritative spec: [`shardstow_technical_specification_v1_0.md`](../shardstow_technical_specification_v1_0.md) | Engineering boundaries: [`CONSTRAINTS.md`](../CONSTRAINTS.md) | Benchmarks: [`encoder/MODEL_RESULTS.md`](../encoder/MODEL_RESULTS.md).
 
 ---
 
-## Baseline Snapshot (`v0.0.7`)
+## Baseline Snapshot (`v0.0.15`)
 
 | Area | Current State |
 | :--- | :--- |
-| Full real library (`plm-mixed-v4-plm2`) | 5,643 books / 176,285 chapters / `3,483.72 MB` raw → `724.87 MB` vault (`1.6646 bpb` frames, `1.7090 bpb` total; `zstd-dict` = `1,203.18 MB`), `6.51%` skip, `4,864.9 s` wall time (`970.7 KB/s` PLM, `188.6 MiB` peak VRAM) |
-| Per-format bpb (`v4-plm2`) | `epub` `1.6574`, `mobi` `1.6614`, `txt` `1.8406`, `pdf` `1.9238` (`5` `mobi_bad`, `5` `pdf_ocr_flagged`) |
-| Latest model (`plm-mixed-v5-41m`) | 40.9M params / `49.74 MB` `model.bin`, `1.5132 bpb` (1 MB held-out), `1.5465 bpb` (10 MB `syncthing` at `584.2 KB/s`, `2.10 GB/hr`, `4.93%` skip, `357 MiB` peak VRAM on RTX 4050 `6,141 MiB`) |
-| Catalog v2 (`catalog.redb`) | Build `15,609 ms → 164 ms`, size `73 MB → 17 MB`, cold `x86_64` search `33 ms → 5 ms` (phone timing pending) |
-| Reader speed | `v5-41m`: `24.5–26.2 s` per 10 ch on `x86_64` 4-core; `v3` (15.7M): `40.7–59.5 s` per 10 ch on Exynos 2100 SDOT 4-core |
-| Android artifact | `dist/shardstow-debug.apk` built at `v0.0.7` (copies vault from SAF into app storage; non-streaming chapter JNI call) |
+| Full real library (`plm-mixed-v6-41m-cal`) | 5,676 books / 172,748 chapters / `3,414.63 MB` raw → **`626.99 MB`** vault (`1.4689 bpb` frames, `1.5860 bpb` total incl. `49.98 MB` overhead vs `1,155.31 MB` / `2.7067 bpb` `zstd-dict`, **`−45.7%`**), `6.12%` skip, `549.7 KB/s` PLM, `357.2 MiB` peak VRAM on RTX 4050 |
+| Zero-overlap held-out (20 unseen books) | `471` ch / `8.85 MB` raw → **`1.4129 bpb`** (`471/471` `PLM2`, `−0.0173 bpb` vs `2^16` baseline `1.4302 bpb`) |
+| Per-format bpb (`v6-41m-cal`) | `epub` `1.3657`, `mobi` `1.4844`, `txt` `1.5428`, `pdf` `1.6130` (`5` `mobi_bad`, `5` `pdf_ocr_flagged`) |
+| Desktop export (`Ryzen 9 8945HS`) | `book 4544` (`24 ch`, `435 KB` raw): **`14.53 s`** warm / **`14.79 s`** cold load at default `B=16, T=8` (`65.02 s` at `B=4, T=1` → `14.03 s` at `B=24, T=8`); `book 4023`: `9.02 s` |
+| Mobile Android (`Exynos 2100`, `SM-G990E`) | Zero-copy SAF open `181 ms` warm (`158 ms` best / `574 ms` cold); `catalog.redb` v2 search `1–5 ms` warm (`13 ms` cold); live stream TTFB `261 ms`; `book 2` (`13 ch`) **`82.40 s`** (`−28.4%` CPU vs `v0.0.12`); `book 4023` (`14 ch`) `95.7 s` (`2.86 KB/s`); `book 3` (`20 ch`) `199.4 s` (`AP 34.0°C / SKIN 33.7°C`); bit-exact ARM64↔x86-64 SHA-256 parity |
+| Release corpus ready locally | 14/14 shards (`9.65 GB` / `9.0 GiB`, SHA-256 verified) at `/mnt/data/datasets/shardstow_release/` (`doab`, `pressbooks`, `arxiv`, `pes2o`, `stackexchange`, `wikimedia`, `fineweb_edu`, `standardebooks`, `gutenberg`) |
 
 ---
 
-## Prioritized Tracks
+## Completed Milestones (`v0.0.8` → `v0.0.15`)
 
-| Priority | Track | Primary Impact | Est. Scope |
+- **Neural PTQ & full pack (`v0.0.11`–`v0.0.12`):** Diagnosed global INT8 `head_w` (`0.0000` nat loss), fixed `cdf_exp_lut` peak (`2^16 → 2^24`) + exact `CDF-24` NLL / `logit_shift` refinement in [`train_codec.py`](../encoder/train_codec.py), trained `plm-mixed-v6-41m-cal`, packed all `5,676` books (`syncthing_full_v6_cal`), and downloaded the `9.0 GiB` open-license release corpus.
+- **CPU decode & batching (`v0.0.9`–`v0.0.10`, `v0.0.13`–`v0.0.14`):** Sparse O(k) n-gram skip CDF + 256-bin histogram neural CDF; hoisted AVX2, AVX-512 VNNI/DQ, NEON+SDOT `2×4`, and `attn_weighted_v_hd64_neon`; cross-chapter batched decode with adaptive `(B=16, T=8)` desktop / `(4, <=4)` mobile defaults and CLI `--batch`/`--threads` overrides; adaptive short-spin + `Condvar` park barrier and fused `gate + up + silu` (−8 barriers/token).
+- **Android SAF/OTG & export UX (`v0.0.9`, `v0.0.13`):** Zero-copy detached `ParcelFileDescriptor`s + `ReadOnlyOverlayBackend` + atomic `pread` reads + progressive streaming JNI; determinate progress bar (`%`, chapters, tokens, elapsed, ETA), cooperative cancel, `FLAG_KEEP_SCREEN_ON`, rotation safety, and **Open / Save Copy… / Share** in [`BookActivity.java`](../android/src/com/shardstow/app/BookActivity.java).
+- **Ingest, security & docs (`v0.0.9`, `v0.0.13`, `v0.0.15`):** EPUB OPF `<spine>` ordering fix, async `spawn_blocking` HTTP decode/export, `zip 2 → 9.10.1` security bump (`0` OSV crate advisories), refreshed [`README.md`](../README.md) and [`encoder/MODEL_RESULTS.md`](../encoder/MODEL_RESULTS.md).
+
+---
+
+## Remaining Work Plan
+
+| Priority | Track | Primary Impact | Scope |
 | :---: | :--- | :--- | :--- |
-| **P0** | CPU decode speed & progressive streaming | Interactive reader/export UX on laptop & mobile | Medium |
-| **P0** | Zero-copy Android SAF/OTG + phone verification | True plug-and-play USB pen-drive experience | Medium |
-| **P1** | `v5-41m` PTQ tightening, packing throughput & full pack | Better bpb + faster multi-GB vault builds | Medium–Large |
-| **P1** | Ingest correctness (EPUB spine, PDF cleanup, `media.pack`, OCR) | Correct reading order, covers/figures, fewer bad inputs | Medium |
-| **P2** | Cross-ISA determinism CI & pen-drive demo packaging | Release reliability (Gate 2 / Gate 3 closure) | Small–Medium |
-| **P2** | Longer context & codec research (`nacrith`, rANS, multilingual) | Compression ceiling & D2/D4 roadmap | Large |
-| **P3** | `server-dual` desktop librarian profile | Optional non-USB companion mode (D6) | Large |
+| **P0** | Cross-ISA determinism CI & release hygiene | Automated Gate 2 / D3 proof on `x86_64` + `aarch64` (SIMD, baseline NEON, scalar); keep default branch `hardcore` clean | Small |
+| **P1** | `plm-stem-v1` model + multi-model vaults | Dedicated engineering/tech/science `model.bin` from downloaded `9.0 GiB` corpus + `manifest_id` routing per chapter | Medium–Large |
+| **P1** | Fast mobile `~15M` `PLM2` tier | Cuts Exynos 2100 full-book exports ~2–3× (~30–60 s) alongside `41M` max-compression tier | Medium |
+| **P1** | Compression & decode ceiling | Sliding-window KV + relative RoPE (replace `512`-tok wrap), higher n-gram skip (`6.12%` → target), integer rANS benchmark, RTX 4050 pack throughput (`549.7 KB/s` @ `357 MiB` VRAM) | Large |
+| **P2** | Ingest & vault completeness | Populate `media.pack` (AVIF/JXL), PDF normalization (`1.6130` vs `1.3657 bpb`), offline VLM OCR (`5` flagged PDFs), audit `5` `mobi_bad` files, incremental append, FAT32 `4 GB` vault sharding, parallel `verify --sample N`, `nacrith_int.rs` decision, multilingual/Tamil (D4) | Medium–Large |
+| **P3** | Packaging & companion mode | Physical USB pen-drive demo bundle (static `x86_64` + `aarch64` binaries, APK, vault); optional `server-dual` desktop librarian profile (strictly outside `shardstow-usb`) | Large |
 
 ---
 
-## 1. Compression & Neural Codec (`encoder/`, `crates/shardstow-codecs`)
+## Track Notes
 
-- **Full-library pack & phone benchmark with `plm-mixed-v5-41m`:** Re-pack the 3.48 GB `syncthing` library with `v5-41m`, record full-vault metrics in `encoder/models_registry.json`, and measure Exynos 2100 decode/export latency alongside `v4-plm2`.
-- **Tighten the `v5` PTQ loss gap:** `plm-mixed-v5-41m` reached `best_val_loss: 3.847` (step 5,500 / 8,000) vs `calib_int8_nll: 4.0068` (`+0.16` nats). In [`encoder/train_codec.py`](../encoder/train_codec.py), `head_w` currently uses a single global per-tensor scale instead of per-channel quantization, and there is no QAT pass. Evaluate per-channel `head_w` / `embed_w`, finer logit/temperature calibration, and short QAT fine-tuning.
-- **Replace hard 512-token context wrap:** [`crates/shardstow-codecs/src/ilogs_int.rs`](../crates/shardstow-codecs/src/ilogs_int.rs) resets `pos = self.idx % cfg.max_seq_len`, discarding context every ~1.9 KB inside 20 KB chapters. Move to sliding-window KV with relative RoPE (or train `max_seq_len = 1024/2048`).
-- **Scale RTX 4050 packing throughput:** `v5-41m` packs at `584.2 KB/s` (`2.10 GB/hr`) while using only `357 MiB` of `6,141 MiB` VRAM. Increase batch occupancy, tune Triton kernels, and overlap CPU/GPU work before packing 10–100+ GB libraries.
-- **Two-tier model profiles:** Keep a fast mobile-friendly profile (~15M, `v4-plm2` class) alongside max-compression profiles (41M+) under pinned manifests.
-- **Backbone & language roadmap (D2, D4):** Decide whether to implement or retire the [`nacrith_int.rs`](../crates/shardstow-codecs/src/nacrith_int.rs) stub, and define tokenizer/manifest hooks for multilingual/Tamil profiles.
+### P0 — Cross-ISA Determinism CI & Release Hygiene (`v0.0.16`)
+- Golden `PLM1` and `PLM2` fixtures committed under `crates/shardstow-codecs/tests/golden/` verified via `crates/shardstow-codecs/tests/golden_determinism.rs` against pinned SHA-256 digests and skipped-token counts.
+- [`.github/workflows/determinism.yml`](../.github/workflows/determinism.yml) runs `x86_64-unknown-linux-gnu` (default SIMD + `force-scalar`) and `aarch64-unknown-linux-gnu` under `qemu-aarch64` (`-cpu max` NEON+SDOT, `-cpu cortex-a53` baseline NEON, and `force-scalar`).
+- Note: `hardcore` is already `origin/HEAD` (the repository default branch).
 
-## 2. CPU Decode Speed & Runtime Polish (Biggest UX Bottleneck)
+### P1 — Domain Models, Mobile Tier & Codec Ceiling
+- **`plm-stem-v1`:** Build a balanced, deduplicated STEM/tech corpus (`doab` + `pressbooks` + `arxiv` + `pes2o` + `stackexchange` ± `wikimedia`/`fineweb_edu`) with a zero-overlap held-out split; train and calibrate under `CDF-24`.
+- **Multi-model routing:** Extend `IlogsIntCodec` to map `manifest_id → PlmModel` so a single vault can mix fiction (`plm-mixed-v6-41m-cal`) and STEM (`plm-stem-v1`) per chapter without changing the `NLB1` header.
+- **Fast mobile `~15M` `PLM2` tier:** Re-train or distill a ~15M `PLM2` model for ~2–3× faster phone exports while still beating `zstd-dict` decisively.
+- **Context length & skip rate:** Replace `pos = idx % cfg.max_seq_len` in [`ilogs_int.rs`](../crates/shardstow-codecs/src/ilogs_int.rs) with sliding-window KV + relative RoPE (or train `1024/2048`), explore pre-warmed static prose n-gram tables, benchmark integer rANS / byte-aligned range coding vs bit-by-bit `CDF-24`, and raise GPU packing occupancy on RTX 4050 (`357 MiB` / `6,141 MiB` VRAM).
 
-- **Eliminate O(V) CDF scan/normalization per token:** [`ilogs_int.rs`](../crates/shardstow-codecs/src/ilogs_int.rs) clears, normalizes, and linearly scans all `vocab_size` entries (up to 16,384) per token — even on skipped tokens. Add a sparse fast-path for n-gram skips plus a Fenwick/chunked prefix sum (or top-k fast-path) for neural steps.
-- **Raise n-gram skip rate:** Real packs hit **`4.9–6.5%`** skipping vs the spec's 30–70% target (cold per-chapter tables + strict Q16 entropy threshold). Explore pre-warmed static prose n-gram tables, calibrated skip thresholds, and avoiding unnecessary neural work on skipped tokens where possible (note: skipping currently still runs `kv.step(..., false)` across layers to preserve KV state).
-- **SIMD & matmul tiling:** In [`crates/shardstow-codecs/src/int_coder.rs`](../crates/shardstow-codecs/src/int_coder.rs), `dot_i8_avx2` widens `i8 → i16` 16 elements per iteration without multi-row tiling, dual accumulators, or AVX-VNNI (`vpdpbusd`). Evaluate tiled GEMV/GEMM and parallelizing `lm_head` across threads for single-chapter streaming.
-- **Entropy coder benchmark:** Compare current bit-by-bit CDF-24 arithmetic coding against integer rANS or byte-aligned range coding for faster mobile decoding (preserving D3 bit-exact determinism).
-- **HTTP & CLI concurrency:**
-  - [`crates/shardstow-usb/src/http.rs`](../crates/shardstow-usb/src/http.rs) executes blocking neural decoding directly inside the async Axum stream (`Body::from_stream`); move decode steps onto `spawn_blocking` / a dedicated worker channel.
-  - Switch `/book/:id/export` from sequential `export_book` to `export_book_parallel_path`.
-  - Parallelize `shardstow verify` in [`crates/shardstow-usb/src/main.rs`](../crates/shardstow-usb/src/main.rs) and add `--sample N` for quick checks on 176k-chapter vaults.
+### P2 — Ingest, Vault Operations & Multilingual (D4)
+- Populate `media.pack` (covers/figures → AVIF/JXL) from [`ingest_diet.py`](../encoder/ingest_diet.py) / [`pack_vault.py`](../encoder/pack_vault.py).
+- Add layout-aware PDF extraction / header-footer stripping, optional `--ocr-backend` for scanned PDFs, and inspect the `5` `mobi_bad` files.
+- Add incremental vault append + cross-run dedup, optional FAT32 `4 GB` vault sharding (`vault_000.nlib`, …), and parallel `shardstow-usb verify --sample N`.
+- Decide whether to implement or retire the `nacrith_int.rs` stub, and define tokenizer/manifest hooks for Tamil/multilingual profiles (D4).
 
-## 3. Android OTG & USB Pen-Drive Flow (Gate 3)
-
-- **Zero-copy SAF/OTG reads:** [`MainActivity.java`](../android/src/com/shardstow/app/MainActivity.java) currently copies the entire vault (`725 MB+`) from the SAF folder into `getFilesDir()/vault`. Pass detached `ParcelFileDescriptor` fds into Rust (`Seek + Read` / `pread`) to read straight off USB OTG storage as specified in `CONSTRAINTS.md`.
-- **Progressive JNI streaming & cancellation:** [`crates/shardstow-ffi/src/lib.rs`](../crates/shardstow-ffi/src/lib.rs) (`nativeReadChapter`) buffers the entire chapter before returning a `jstring`. Replace with chunk callbacks for sub-100 ms TTFB, cancelable decodes, and multi-chapter export progress (keeping the UI minimal — no rich annotation reader per Spec §2).
-- **Phone benchmark refresh:** Verify `catalog.redb` v2 search latency on Exynos 2100 (replacing the old v1 `174 ms` measurement) and log `v4-plm2` / `v5-41m` mobile timings in `models_registry.json`.
-- **Real pen-drive flagship demo & FAT32 sharding:** Package static Linux `x86_64` + Android `aarch64` binaries, APK, pinned model, catalog, and vault onto a physical USB drive. Add optional sharded vault files (`vault_000.nlib`, ...) before vaults cross FAT32's 4 GB single-file limit.
-
-## 4. Ingest Diet, Metadata & Media Sidecar (Gate 3)
-
-- **Fix EPUB reading order:** [`encoder/ingest_diet.py`](../encoder/ingest_diet.py) iterates `sorted(zf.namelist())` instead of following the OPF `<spine>` order.
-- **Scanned PDF OCR backend:** Wire local offline VLM OCR (`Qwen3-VL-4B` / `Granite Vision 4.1`) behind `--ocr-backend` for the image-only PDFs already flagged (`5` in `syncthing_full_plm2`).
-- **PDF normalization:** PDFs compress `0.26 bpb` worse than EPUBs (`1.9238` vs `1.6574 bpb`) due to `pypdf` layout/hyphenation/header-footer noise. Add layout-aware extraction and repeated-header/footer stripping.
-- **Populate `media.pack`:** `shardstow-core` and the `.epub` exporter already support `media.pack`, but `ingest_diet.py` and [`encoder/pack_vault.py`](../encoder/pack_vault.py) currently emit `"media_refs": []`. Add cover/figure extraction and AVIF/JXL transcoding.
-- **Incremental vault append & MOBI audit:** Support appending new books and cross-run deduplication without re-packing 3.48 GB from scratch, and inspect the `5` `mobi_bad` files from the full run.
-
-## 5. Verification, CI & `server-dual` (Gate 2 / D3 / D6)
-
-- **Cross-ISA determinism CI:** Add automated workflows (e.g., `x86_64` AVX2 + scalar and QEMU `aarch64` NEON/SDOT + scalar) verifying bit-exact SHA-256 decode of golden `PLM1` and `PLM2` frames.
-- **Optional `server-dual` profile:** [`crates/shardstow-server/src/main.rs`](../crates/shardstow-server/src/main.rs) is currently a catalog-seed builder and status stub. Desktop/server-only features (body FTS, semantic search, librarian Q&A/summaries) stay strictly out of `shardstow-usb`.
+### P3 — Pen-Drive Bundle & `server-dual` (D6)
+- Assemble a turnkey physical USB pen-drive demo (static Linux `x86_64` + Android `aarch64` binaries, APK, pinned model, catalog, vault).
+- Keep optional desktop/server librarian features (body FTS, semantic search, Q&A) strictly in `shardstow-server`, never in `shardstow-usb`.
 
 ## Non-Goals (from `CONSTRAINTS.md` / Spec §2)
 
@@ -79,21 +70,3 @@ Authoritative spec: [`shardstow_technical_specification_v1_0.md`](../shardstow_t
 - No GPU/CUDA dependencies in reader crates and no mandatory `mmap`.
 - No custom annotation, highlighting, or rich e-reader UI.
 - No Windows packaging or external database daemons in v1.
-
----
-
-## Naming
-
-Renamed from `pocketlib` to **`ShardStow`** (`shardstow`) — captures seekable chapter shards stowed compactly for offline USB/mobile reading. Initial web search turned up no direct crates.io, GitHub, or software collisions (verify crates.io, GitHub handle, domain, and trademark databases directly before publishing).
-
-- Potential format pairing: CLI `shardstow`, optional vault extension `.stow` (keep `NLB1` header / `.nlib` read support for compatibility with existing packed vaults such as `dist/syncthing_full_plm2`).
-- Alternative shortlist explored:
-
-| Vibe | Name Ideas | CLI / Format Feel |
-| :--- | :--- | :--- |
-| Physical archive / compression | **Tomepress**, **Foliozip**, **Quarto**, **CodexPack**, **Shelflet** | `tomepress`, `.tlib` / `.flib` / `.qlib` |
-| Small-object / portable USB | **Thumbstack**, **Satchel**, **Cairn**, **PocketCodex**, **Kapsul** | `tstack` / `satchel`, `.stch` / `.cairn` |
-| Distilled knowledge / manuscript | **Enchiridion**, **Palimpsest**, **Vellum**, **Brevier**, **Codicle** | `vellum` / `brevier`, `.vlm` / `.cdl` |
-| Crisp CLI / Unix-y | **nlib**, **tome**, **bpress**, **foli**, **slib** | `tome search`, `bpress export` |
-| Literary / archival homage | **Alexandrine**, **Scriptorium**, **Borges**, **Folio** | `folio`, `.nlib` / `.fol` |
-| Indian / multilingual nod *(D4)* | **Pustak** *(book)*, **Granth** *(treatise)*, **Olai** *(palm-leaf manuscript)*, **Tala** | `olai`, `.olai` / `.grn` |

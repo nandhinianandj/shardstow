@@ -1,0 +1,54 @@
+name: Cross-ISA Determinism
+
+on:
+  push:
+    branches: [hardcore]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  x86_64:
+    name: x86_64 (SIMD + forced scalar)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run shardstow-codecs tests (default SIMD)
+        run: cargo test -p shardstow-codecs --features "zstd-dict,codec-ilogs"
+      - name: Run golden determinism tests (forced scalar)
+        run: cargo test -p shardstow-codecs --no-default-features --features "codec-ilogs,force-scalar"
+      - name: Run shardstow-core tests
+        run: cargo test -p shardstow-core
+
+  aarch64:
+    name: aarch64 (NEON+SDOT, baseline NEON, forced scalar via QEMU)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+      - name: Install aarch64 cross-compiler and QEMU user emulator
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+      - name: Test NEON+SDOT (qemu-aarch64 -cpu max)
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: "qemu-aarch64 -cpu max -L /usr/aarch64-linux-gnu"
+        run: cargo test --target aarch64-unknown-linux-gnu -p shardstow-codecs --no-default-features --features "codec-ilogs"
+      - name: Test baseline NEON without SDOT (qemu-aarch64 -cpu cortex-a53)
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: "qemu-aarch64 -cpu cortex-a53 -L /usr/aarch64-linux-gnu"
+        run: cargo test --target aarch64-unknown-linux-gnu -p shardstow-codecs --no-default-features --features "codec-ilogs" --test golden_determinism
+      - name: Test forced scalar (qemu-aarch64 -cpu max + force-scalar)
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: "qemu-aarch64 -cpu max -L /usr/aarch64-linux-gnu"
+        run: cargo test --target aarch64-unknown-linux-gnu -p shardstow-codecs --no-default-features --features "codec-ilogs,force-scalar"

@@ -1,11 +1,14 @@
 use std::sync::Arc;
 
-use shardstow_core::{manifest_id_from_bytes, CodecRegistry};
+#[cfg(feature = "zstd-dict")]
+use shardstow_core::manifest_id_from_bytes;
+use shardstow_core::CodecRegistry;
 
 #[cfg(feature = "zstd-dict")]
 pub mod zstd_dict;
 
 #[cfg(feature = "codec-ilogs")]
+#[cfg_attr(feature = "force-scalar", allow(dead_code))]
 pub mod int_coder;
 
 #[cfg(feature = "codec-fot")]

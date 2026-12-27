@@ -481,7 +481,8 @@
           "first": 574,
           "relaunch": 495,
           "after_update": 382,
-          "warm": 181
+          "warm": 181,
+          "warm_best_v014": 158
         },
         "browse_50_ms": 2,
         "catalog_v2_search_ms": {
@@ -490,7 +491,8 @@
           "warm_empty": 1,
           "warm_ursula": 2,
           "warm_heinlein": 5,
-          "warm_asimov": 5
+          "warm_asimov": 5,
+          "warm_bradbury": 5
         },
         "stream_book578_ch17_20033c": {
           "ttfb_ms": 261,
@@ -499,12 +501,27 @@
         "export_book3702_1ch_epub_cli_ms": 960,
         "export_book2_13ch_262kb_epub_cli_ms": 95900,
         "export_book2_13ch_taskset_f0_ms": 104010,
+        "export_book2_13ch_v013_spinbarrier_neon_ms": 105750,
+        "export_book2_13ch_v013_user_s": 418.98,
+        "export_book2_13ch_v014_adaptive_t4_ms": 82400,
+        "export_book2_13ch_v014_adaptive_t4_user_s": 267.16,
+        "export_book2_13ch_v014_adaptive_t2_ms": 167510,
+        "export_book2_13ch_v014_adaptive_t2_user_s": 305.84,
         "export_book2_content_sha256": "852c66a2bb89c011e6baaead0b91010391d4b800d2b867a8a616410ba157938a",
         "export_book2_matches_x86_64_host": true,
         "export_book4544_24ch_462kb_epub_apk_ms": 171236,
         "export_book4544_size_bytes": 191517,
         "export_book4544_kbps": 2.7,
         "export_book4544_note": "In-app SAF export with attn_weighted_v_hd64_neon + dot_i8_2x4_neon_sdot; ended cool (AP 35.5C, SKIN 35.2C).",
+        "export_book3_20ch_410kb_epub_apk_v014_ms": 199387,
+        "export_book3_size_bytes": 168198,
+        "export_book3_kbps": 2.01,
+        "export_book3_note": "v0.0.14 in-app SAF export (adaptive barrier + fused gate+up+silu); ice-cold (AP 34.0C, SKIN 33.7C, BAT 33.1C, mStatus=0).",
+        "export_book4023_14ch_280kb_epub_apk_v014_ms": 95669,
+        "export_book4023_size_bytes": 115332,
+        "export_book4023_kbps": 2.86,
+        "host_ryzen9_export_book4023_b16_t8_ms": 9020,
+        "host_ryzen9_export_book3_b16_t8_ms": 13058,
         "host_ryzen9_export_book4544_ms": 21839,
         "host_ryzen9_export_book2_ms": 13740,
         "host_ryzen9_export_book4127_ms": 22229,

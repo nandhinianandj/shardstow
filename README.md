@@ -4,7 +4,7 @@
 
 ShardStow packs large EPUB/PDF/MOBI/TXT libraries onto commodity USB drives using deterministic integer-only neural compression (`PLM1`/`PLM2` + 24-bit integer CDF arithmetic coding + online 1–4-gram skipping), sub-5 ms metadata-only search (`catalog.redb` v2), progressive chapter streaming, and standalone `.md`/`.epub` single-book checkout.
 
-> **Current tag:** `v0.0.11` (`ec8ab1f`) · **Authoritative spec:** [`shardstow_technical_specification_v1_0.md`](shardstow_technical_specification_v1_0.md) · **Engineering constraints:** [`CONSTRAINTS.md`](CONSTRAINTS.md)
+> **Current tag:** `v0.0.14` (`7f629ab`) · **Authoritative spec:** [`shardstow_technical_specification_v1_0.md`](shardstow_technical_specification_v1_0.md) · **Engineering constraints:** [`CONSTRAINTS.md`](CONSTRAINTS.md)
 
 ---
 
@@ -12,16 +12,24 @@ ShardStow packs large EPUB/PDF/MOBI/TXT libraries onto commodity USB drives usin
 
 - **Deterministic integer-only neural decode (D3):** Zero floating-point math, zero CUDA/GPU dependencies, and zero mandatory `mmap` inside reader crates. Bit-exact SHA-256 parity across Python/CUDA Triton packing, `x86_64` (AVX-512 VNNI/DQ, AVX2, scalar), and `aarch64` (NEON+SDOT, NEON, scalar).
 - **Seekable 24-byte `NLB1` frames:** Independent chapter frames carrying `codec_id`, `manifest_id` (pinned SHA-256 prefix), `raw_len`, and `crc32`. Streaming tee-readers verify `raw_len` and `crc32` at EOF before hot-cache promotion.
-- **Cross-chapter batched export (`B=4`):** `ColdCodec::unpack_batch_sync` advances multiple chapters per DRAM weight read using row-parallel scoped workers and `(slot, kv_head)`-parallel GQA attention, keeping single-chapter `unpack_stream` unchanged for live preview.
+- **Cross-chapter batched export (adaptive `B, T`):** `ColdCodec::unpack_batch_sync` advances multiple chapters per DRAM weight read using row-parallel scoped workers, fused `gate + up + silu` (−8 barriers/token), adaptive short-spin + `Condvar` park barriers, and hardware-aware defaults (`B=16, T=8` on `>= 8`-core desktop/server; `B=4, T<=4` on mobile/`< 8`-core), keeping single-chapter `unpack_stream` unchanged for live preview.
 - **Instant metadata search (D5):** `catalog.redb` v2 stores title, author, TOC, tags, and chapter offsets in binary slabs with delta-varint postings (no body inverted index or vector DB on the USB target).
 - **Zero-copy Android SAF/OTG:** Thin C-ABI/JNI seam (`shardstow-ffi`) accepts detached `ParcelFileDescriptor`s with a read-only overlay catalog backend, atomic `pread` vault reads, and progressive cancelable chapter streaming.
 - **Canonical Markdown primary (D1):** Offline ingest normalizes EPUB (true OPF `<spine>` order), MOBI, PDF, and TXT into canonical Markdown with MinHash deduplication.
 
 ---
 
-## Verified Benchmarks
+## Benchmarks & Verified Results
 
-Full model history lives in [`encoder/models_registry.json`](encoder/models_registry.json) and [`encoder/MODEL_RESULTS.md`](encoder/MODEL_RESULTS.md). Binary weights are gitignored under `encoder/artifacts/`.
+Headline numbers on `v0.0.14` (`plm-mixed-v6-41m-cal`, `40.9M` / `49.74 MB` `PLM2` `int16`-residual, `CDF-24`):
+
+- **Full real library (`syncthing_full_v6_cal`):** **`5,676` books / `172,748` chapters / `3.41 GB` (`3,414.63 MB`) raw → `627 MB` (`626.99 MB`) vault** — **`1.4689 bpb`** frames / **`1.5860 bpb`** total (incl. `49.98 MB` overhead), **`45.7%` smaller than `zstd-dict`** (`1,155.31 MB` / `2.7067 bpb`). *(See train-overlap caveat below.)*
+- **Zero-overlap held-out (20 unseen books, `471` ch, `8.85 MB`):** **`1.4129 bpb`** (`471/471` `PLM2`, `−0.0173 bpb` vs `2^16` baseline `1.4302 bpb`).
+- **Desktop export (`Ryzen 9 8945HS`, `book 4544`, 24 ch, `435 KB` raw):** **`14.53 s`** warm / **`14.79 s`** cold load at default `B=16, T=8` (`65.02 s` at `B=4, T=1` → `14.03 s` at `B=24, T=8`).
+- **Mobile Android SAF / OTG (`Exynos 2100`, `SM-G990E`):** **`181 ms`** warm (`158 ms` best / `574 ms` cold) zero-copy SAF open · **`1–5 ms`** warm (`13 ms` cold) `catalog.redb` v2 search · **`261 ms`** live chapter stream TTFB · **`82.40 s`** `book 2` (`13 ch`, `v0.0.14` `B=4, T=4`, `−28.4%` CPU vs `v0.0.12`).
+- **Bit-exact determinism:** Identical SHA-256 parity across CUDA/Python packing, `x86_64` (AVX-512 VNNI/DQ, AVX2), and `aarch64` (NEON+SDOT).
+
+Full tables, per-format breakdown, `(B, T)` sweep, and raw telemetry live in [`encoder/MODEL_RESULTS.md`](encoder/MODEL_RESULTS.md) and [`encoder/models_registry.json`](encoder/models_registry.json). Binary weights remain gitignored under `encoder/artifacts/`.
 
 ### Compression
 
@@ -32,9 +40,9 @@ Full model history lives in [`encoder/models_registry.json`](encoder/models_regi
 | `plm-mixed-v4-plm2` | 1 MB held-out mixed | 15.7M / 19.1 MB | `1.7103` | `PLM2` (`int16` residual) |
 | `plm-mixed-v5-41m` | 1 MB held-out mixed | 40.9M / 49.7 MB | `1.5132` | `1.5465 bpb` on 10 MB `syncthing` |
 | **`plm-mixed-v6-41m-cal`** | **20 unseen books (`471` ch, `8.85 MB`)** | **40.9M / 49.7 MB** | **`1.4129`** | `cdf_max=2^24` + NLL `logit_shift` (`-0.0173 bpb` vs `2^16` `1.4302`) |
+| **`plm-mixed-v6-41m-cal`** | **Full library (`5,676` books, `3,414.63 MB`)** | **40.9M / 49.7 MB** | **`1.4689`** | **`626.99 MB`** vault (`1.5860 bpb` total; **`-45.7%`** vs `zstd-dict` `1,155.31 MB`) |
 
-- Historical full-library pack (`plm-mixed-v4-plm2`): `5,643` books / `176,285` chapters / `3,483.72 MB` raw → **`724.87 MB` vault** (`1.6646 bpb` frames, `1.7090 bpb` total vs `1,203.18 MB` `zstd-dict`), `6.51%` skip, `4,864.9 s` on RTX 4050.
-- Solid non-random-access reference: `fot+xz:9e` solid 100 MB `syncthing` = `1.8587 bpb`.
+> **Train-overlap caveat:** `plm-mixed-v6-41m-cal` was trained on 955 unzipped books (`551.8 MB`) from the same `syncthing/ebooks` root (~16% in-distribution); the 20 zero-overlap held-out books scored **`1.4129 bpb`**. Solid non-random-access reference: `fot+xz:9e` solid 100 MB `syncthing` = `1.8587 bpb`.
 
 ### Cross-Chapter Batched Export (`v0.0.9` → `v0.0.10`, `B=4`)
 
@@ -124,8 +132,11 @@ target/release/shardstow-usb --root "$VAULT" search "frontier" --limit 5
 # Verify CRC32 integrity of every frame
 target/release/shardstow-usb --root "$VAULT" verify
 
-# Single-book checkout (batched B=4 decode) to .epub or .md
+# Single-book checkout using hardware-aware defaults (B=16, T=8 on >=8-core desktop; B=4, T<=4 on mobile)
 target/release/shardstow-usb --root "$VAULT" export 5 --fmt epub -o ./out
+
+# Override batch size and worker threads explicitly
+target/release/shardstow-usb --root "$VAULT" export 5 --fmt epub --batch 8 --threads 4 -o ./out
 
 # Minimal local HTTP chapter previewer (/, /search, /book/{id}/ch/{n}, /book/{id}/export, /media/{hash})
 target/release/shardstow-usb --root "$VAULT" serve --bind 127.0.0.1:8080

@@ -231,21 +231,132 @@ def render_results_md(registry_path: Path = DEFAULT_REGISTRY, out_path: Path = D
         "",
         "## 3. Full Real Library Packs",
         "",
-        "| Model | Books / Chapters | Raw MB | Vault MB | `bpb` (frames / total) | `zstd-dict` MB | Skip % | Wall Time |",
-        "| --- | --- | ---: | ---: | --- | ---: | ---: | ---: |",
+        "| Model | Books / Chapters | Raw MB | Vault MB | `bpb` (frames / total) | `zstd-dict` MB | vs `zstd-dict` | Skip % | Wall Time |",
+        "| --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: |",
     ])
     for m in reg.get("models", []):
         ef = m.get("eval_full_syncthing")
         if not ef:
             continue
+        savings_pct = (1.0 - ef["vault_mb"] / ef["zstd_only_mb"]) * 100.0
         lines.append(
             f"| `{m['id']}` | {ef['books']:,} / {ef['chapters']:,} | `{ef['raw_mb']:.2f}` | `{ef['vault_mb']:.2f}` | "
             f"`{ef['hybrid_bpb_frames']:.4f}` / `{ef['hybrid_bpb_total']:.4f}` | `{ef['zstd_only_mb']:.2f}` | "
-            f"{ef['skip_pct']:.2f}% | `{ef['wall_sec']:.1f} s` |"
+            f"`-{savings_pct:.1f}%` | {ef['skip_pct']:.2f}% | `{ef['wall_sec']:.1f} s` |"
         )
+    for m in reg.get("models", []):
+        eh = m.get("eval_20books_heldout")
+        if not eh:
+            continue
+        delta = eh["hybrid_bpb_frames"] - eh["baseline_cdf16_bpb_frames"]
+        lines.extend([
+            "",
+            f"### 3a. 20-Book Zero-Overlap Held-Out Benchmark (`{m['id']}`)",
+            "",
+            "| Books / Chapters | Raw Bytes | Vault Bytes | `CDF-24` bpb (`2^24`) | Baseline (`2^16`) | Delta | Split |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | --- |",
+            f"| {eh['books']} / {eh['chapters']} | `{eh['raw_bytes']:,}` | `{eh['vault_bytes']:,}` | "
+            f"**`{eh['hybrid_bpb_frames']:.4f}`** | `{eh['baseline_cdf16_bpb_frames']:.4f}` | "
+            f"`{delta:+.4f} bpb` | `{eh['hybrid_split']['plm']}/{eh['chapters']}` PLM2 |",
+            "",
+            f"- PTQ calibration fix: {eh['ptq_fix']}.",
+        ])
+
+    for m in reg.get("models", []):
+        ef = m.get("eval_full_syncthing")
+        if not ef or "per_kind_zstd_bpb" not in ef:
+            continue
+        overhead_mb = ef.get("overhead_bytes", 0) / 1e6
+        hs = ef.get("hybrid_split", {})
+        split_str = (
+            f"Split: `{hs.get('ilogs-qwen3', 0):,}` `ilogs-qwen3` / `{hs.get('zstd-dict', 0):,}` `zstd-dict` · "
+            if hs
+            else ""
+        )
+        lines.extend([
+            "",
+            f"### 3b. Per-Format Breakdown — Full Library Pack (`{m['id']}`, `syncthing_full_v6_cal`)",
+            "",
+            f"- Vault: **`{ef['raw_mb']:.2f} MB` raw → `{ef['vault_mb']:.2f} MB` frames** "
+            f"(`{ef['hybrid_bpb_frames']:.4f} bpb` frames / **`{ef['hybrid_bpb_total']:.4f} bpb` total** incl. `{overhead_mb:.2f} MB` model+catalog overhead) "
+            f"vs `zstd-dict` **`{ef['zstd_only_mb']:.2f} MB`** (`{ef['zstd_bpb_frames']:.4f} bpb`).",
+            f"- {split_str}`{ef['plm_kbps']:.1f} KB/s` PLM (`{ef['wall_kbps']:.1f} KB/s` wall) · `{ef['peak_vram_mb']:.1f} MiB` peak VRAM.",
+            "",
+            "| Format | Books | Raw MB | `PLM2` Hybrid bpb | `zstd-dict` bpb | Delta vs `zstd-dict` |",
+            "| --- | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for kind in ("epub", "mobi", "txt", "pdf"):
+            if kind not in ef["per_kind_bpb"]:
+                continue
+            kb = ef["per_kind_bpb"][kind]
+            zb = ef["per_kind_zstd_bpb"][kind]
+            pct = (1.0 - kb / zb) * 100.0
+            lines.append(
+                f"| `{kind}` | {ef['books_by_kind'][kind]:,} | `{ef['per_kind_raw_mb'][kind]:.2f}` | "
+                f"**`{kb:.4f}`** | `{zb:.4f}` | `-{pct:.1f}%` |"
+            )
+        if ef.get("note"):
+            lines.extend(["", f"> **Train-overlap caveat:** {ef['note']}"])
+
+    for m in reg.get("models", []):
+        sw = m.get("x86_64_book4544_batch_thread_sweep")
+        if not sw:
+            continue
+        lines.extend([
+            "",
+            f"## 4. Batched Export `(B, T)` Sweep — {sw['cpu']} (`book {sw['book_id']}`, `{sw['chapters']}` ch, `{sw['raw_bytes']:,} B` raw)",
+            "",
+            f"Barrier / fusion: {sw['barrier']}. All points bit-exact SHA-256 identical (`{str(sw['all_bit_exact']).lower()}`).",
+            "",
+            "| Batch `B` | Threads `T` | Wall Time | Throughput | Notes |",
+            "| ---: | ---: | ---: | ---: | --- |",
+        ])
+        for key, note in [
+            ("B4_T1", "Zero barriers"),
+            ("B4_T2", "1.96× over `T=1`"),
+            ("B4_T4", "Mobile/low-core default batch"),
+            ("B4_T8", "DRAM-bound at `B=4`"),
+            ("B8_T4", "+14.6% vs `B=4, T=4` at same 4 threads"),
+            ("B8_T8", "+34.3% vs `B=4, T=4`"),
+            ("B12_T8", ""),
+            ("B16_T8", "**Desktop/server default (`>= 8` cores)**"),
+            ("B24_T8", "+51.8% vs `B=4, T=4`"),
+        ]:
+            pt = sw["results"].get(key)
+            if not pt:
+                continue
+            b_s, t_s = key[1:].split("_T")
+            lines.append(
+                f"| `{b_s}` | `{t_s}` | `{pt['sec']:.2f} s` | `{pt['kbps']:.2f} KB/s` | {note} |"
+            )
+
+    for m in reg.get("models", []):
+        ph = m.get("phone_exynos2100_sdot_4core_batched_b4")
+        if not ph:
+            continue
+        so = ph["saf_open_zero_copy_ms"]
+        sr = ph["catalog_v2_search_ms"]
+        st = ph["stream_book578_ch17_20033c"]
+        lines.extend([
+            "",
+            f"## 5. Android SAF / OTG Telemetry — {ph['device']}",
+            "",
+            "| Operation | Metric | Notes |",
+            "| --- | ---: | --- |",
+            f"| Zero-copy SAF open (`5,676` books, `598 MiB`) | **`{so['warm']} ms`** warm (`{so['warm_best_v014']} ms` best) / `{so['first']} ms` cold | `{so['relaunch']} ms` relaunch, `{so['after_update']} ms` post-update; 0 bytes copied to app storage |",
+            f"| Browse / list `50` books | **`{ph['browse_50_ms']} ms`** | `16,305 B` JSON |",
+            f"| `catalog.redb` v2 search | **`{sr['warm_empty']}–{sr['warm_bradbury']} ms`** warm / `{sr['cold_dune']} ms` cold | `\"\"` `{sr['warm_empty']} ms`, `\"ursula\"` `{sr['warm_ursula']} ms`, `\"heinlein\"` `{sr['warm_heinlein']} ms`, `\"asimov\"` `{sr['warm_asimov']} ms`, `\"bradbury\"` `{sr['warm_bradbury']} ms`, relaunch `\"dune\"` `{sr['relaunch_dune']} ms` |",
+            f"| Live chapter stream (`book 578 ch 17`, `20,033` chars) | **`{st['ttfb_ms']} ms`** TTFB | `{st['total_ms']:,} ms` total (1-core `unpack_stream`) |",
+            f"| In-app export `book 3` (`20 ch`, `410 KB` XHTML, `v0.0.14`) | **`{ph['export_book3_20ch_410kb_epub_apk_v014_ms']/1000:.1f} s`** (`{ph['export_book3_kbps']:.2f} KB/s`) | Adaptive barrier + fused SiLU; `AP 34.0°C / SKIN 33.7°C / mStatus=0` |",
+            f"| In-app export `book 4023` (`14 ch`, `280 KB` XHTML, `v0.0.14`) | **`{ph['export_book4023_14ch_280kb_epub_apk_v014_ms']/1000:.1f} s`** (`{ph['export_book4023_kbps']:.2f} KB/s`) | Host Ryzen 9 `B=16, T=8`: `{ph['host_ryzen9_export_book4023_b16_t8_ms']/1000:.2f} s` |",
+            f"| In-app export `book 4544` (`24 ch`, `462 KB` XHTML, `v0.0.13`) | **`{ph['export_book4544_24ch_462kb_epub_apk_ms']/1000:.1f} s`** (`{ph['export_book4544_kbps']:.2f} KB/s`) | NEON 2x4 + `v_hd64`; `AP 35.5°C / SKIN 35.2°C` |",
+            f"| CLI `book 2` A/B (`13 ch`, `262 KB` XHTML) | **`{ph['export_book2_13ch_v014_adaptive_t4_ms']/1000:.2f} s`** (`v0.0.14` `B=4, T=4`) | `{ph['export_book2_13ch_v014_adaptive_t4_user_s']:.1f} s` user vs `v0.0.12` `{ph['export_book2_13ch_262kb_epub_cli_ms']/1000:.2f} s` / `v0.0.13` `{ph['export_book2_13ch_v013_spinbarrier_neon_ms']/1000:.2f} s` (`{ph['export_book2_13ch_v013_user_s']:.1f} s` user); `T=2`: `{ph['export_book2_13ch_v014_adaptive_t2_ms']/1000:.2f} s` |",
+            f"| Cross-ISA bit-exact parity (`ARM64` ↔ `x86_64`) | **Match** | `book 2` 17 inner files `content_sha256 = {ph['export_book2_content_sha256']}` |",
+        ])
+
     lines.extend([
         "",
-        "## 4. `catalog.redb` v1 → v2 (`5,643` books / `176,285` chapters)",
+        "## 6. `catalog.redb` v1 → v2 (`5,643` books / `176,285` chapters)",
         "",
         "| Metric | Schema v1 (JSON rows) | Schema v2 (Binary slabs + delta-varint + lazy load) | Improvement |",
         "| --- | ---: | ---: | ---: |",

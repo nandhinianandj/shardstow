@@ -254,6 +254,15 @@ Per [`CONSTRAINTS.md`](CONSTRAINTS.md) and [`shardstow_technical_specification_v
 - [`encoder/MODEL_RESULTS.md`](encoder/MODEL_RESULTS.md) — Model version history & benchmark tables.
 - [`bench/README.md`](bench/README.md) — Gate 0 benchmark harness.
 
+## Inspirations & Prior Work
+
+ShardStow draws directly on four recent text-compression projects and adapts their ideas for a deterministic, CPU-only, zero-`mmap` portable ebook vault:
+
+- **[tufazip](https://tufalabs.ai/research/tufazip/)** (Tufa Labs) — Compact offline Transformer priors and total-size breakeven analysis (payload + weights + decoder) on `enwik9`.
+- **[ilogs](https://github.com/voyage-ai/ilogs)** ([blog post](https://blog.voyageai.com/2026/12/15/way-faster-lossless-compression-with-llms/), Voyage AI) — Pure integer-only Qwen3-style neural compression (`int8` weights/activations, `Q16` residual stream, fixed-point LUTs) for bit-exact cross-device decoding ([`ilogs_int.rs`](crates/shardstow-codecs/src/ilogs_int.rs)).
+- **[Nacrith](https://github.com/st4ck/nacrith)** ([arXiv:2602.19626](https://arxiv.org/abs/2602.19626), Roberto Tacconelli) — Ensemble context modeling paired with high-precision CDF arithmetic coding ([`int_coder.rs`](crates/shardstow-codecs/src/int_coder.rs); `codec_id = 4` is reserved for a future Nacrith-style slot).
+- **[FOT — Frequency-Ordered Tokenization](https://github.com/avocardio/fot)** ([arXiv:2602.22958](https://arxiv.org/abs/2602.22958), Maximilian Kalcher) — Frequency-ordered subword transform for classical compressors (`codec-fot` / [`fot_zstd.rs`](crates/shardstow-codecs/src/fot_zstd.rs), `fot-zstd`, and `fot+xz` baselines).
+
 ## License
 
 Apache-2.0 (declared in [`Cargo.toml`](Cargo.toml)).

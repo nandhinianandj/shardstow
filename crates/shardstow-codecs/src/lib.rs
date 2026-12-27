@@ -59,14 +59,8 @@ pub fn build_registry_with_root(
     #[cfg(feature = "codec-ilogs")]
     {
         let codec = match root {
-            Some(dir)
-                if dir.join("model.bin").exists()
-                    && dir.join("vocab_bytes.bin").exists()
-                    && dir.join("model_manifest.json").exists() =>
-            {
-                ilogs_int::IlogsIntCodec::lazy_from_dir(dir.to_path_buf())
-            }
-            _ => ilogs_int::IlogsIntCodec::new_unloaded(),
+            Some(dir) => ilogs_int::IlogsIntCodec::lazy_from_dir_with_extras(dir.to_path_buf()),
+            None => ilogs_int::IlogsIntCodec::new_unloaded(),
         };
         reg.register(Arc::new(codec));
     }

@@ -363,8 +363,98 @@ def render_results_md(registry_path: Path = DEFAULT_REGISTRY, out_path: Path = D
         "| Build time | `15,609 ms` | **`164 ms`** | **`95×` faster** |",
         "| File size | `73 MB` | **`17 MB`** | **`4.3×` smaller** |",
         "| Cold `search` (`x86_64`) | `33 ms` *(v1 eager)* | **`5 ms`** | **`6.6×` faster** |",
-        "",
     ])
+
+    for m in reg.get("models", []):
+        hs = m.get("eval_heldout_stem_60ch")
+        if not hs:
+            continue
+        tr = m.get("training", {})
+        cal = m.get("calibration", {})
+        ptq = m.get("eval_ptq_gap_heldout_stem_16ch")
+        rv = m.get("eval_reverse_fiction_30ch")
+        mv = m.get("mixed_vault_smoke")
+        ref = m.get("git_tag") or m.get("git_rev") or "-"
+        ptq_str = (
+            f"apples-to-apples PTQ gap (`{ptq['n_chunks']}` chunks): **`{ptq['gap_nats']:+.4f}` nats** "
+            f"(`fp={ptq['fp_nll']:.4f}`, `int8={ptq['int8_nll']:.4f}`)"
+            if ptq
+            else ""
+        )
+        lines.extend([
+            "",
+            f"## 7. Domain-Specialized Model — `{m['id']}` (`{ref}`, `PLM{m.get('plm_version', 2)}`, `CDF-24`)",
+            "",
+            f"- Manifest ID: `{m['manifest_id']}` · Params: `{m['params']/1e6:.2f}M` · `model.bin`: `{m['model_bytes']:,} B` (`{m['model_bytes']/1e6:.2f} MB`) · "
+            f"Fresh `vocab=16384` SHA-256 prefix: `{tr.get('vocab_bytes_sha256_prefix', '-')}` (`{tr.get('bytes_per_token', 0):.2f} B/tok`).",
+            f"- Training / PTQ: `best_step={tr.get('best_step', '-')}`, `best_val_loss={tr.get('best_val_loss', 0):.4f}`, "
+            f"`calib_int8_nll={cal.get('calib_int8_nll', 0):.4f}`, `logit_shift={cal.get('logit_shift', '-')}`, "
+            f"`res_real_full_scale={cal.get('res_real_full_scale', 0):.3f}` (`res_scale={cal.get('res_scale', 0):.6f}`)"
+            + (f"; {ptq_str}." if ptq_str else "."),
+            "- Status: **No public redistributable STEM vault packed** (held pending per-document licensing review across arXiv/DOAB/peS2o/StackExchange).",
+            "",
+            f"### 7a. Per-Domain Held-Out STEM Benchmark (`{hs['chapters']}` ch, `{hs['raw_bytes']:,} B` raw)",
+            "",
+            "| Domain | Raw Bytes | `zstd-dict`* | `v6-41m-cal` | `" + m["id"] + "` | Oracle `min(s,v,z)` | Picks (`s/v/z`) |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for dom in ("doab", "pressbooks", "arxiv", "pes2o", "stackexchange", "wikimedia"):
+            dd = hs["per_domain"].get(dom)
+            if not dd:
+                continue
+            pk = dd["oracle_pick"]
+            lines.append(
+                f"| `{dom}` | `{dd['raw_bytes']:,}` | `{dd['zstd_bpb']:.4f}` | `{dd['v6_bpb']:.4f}` | "
+                f"**`{dd['stem_bpb']:.4f}`** | `{dd['oracle_bpb']:.4f}` | `{pk['stem']}/{pk['v6']}/{pk['zstd']}` |"
+            )
+        osp = hs["oracle_split"]
+        lines.append(
+            f"| **OVERALL** | **`{hs['raw_bytes']:,}`** | **`{hs['zstd_dict_bpb']:.4f}`** | **`{hs['v6_41m_cal_bpb']:.4f}`** | "
+            f"**`{hs['stem_v1_bpb']:.4f}`** | **`{hs['oracle_hybrid_bpb']:.4f}`** | **`{osp['stem']}/{osp['v6']}/{osp['zstd']}`** |"
+        )
+        oh_mb = hs["stem_overhead_bytes"] / 1e6
+        be_mib = hs["breakeven_raw_mb_vs_v6"] * 1e6 / (1024 * 1024)
+        obe_mib = hs["oracle_breakeven_raw_mb_vs_v6"] * 1e6 / (1024 * 1024)
+        lines.extend([
+            "",
+            f"- Compressed bytes: `zstd-dict` `{hs['zstd_dict_bytes']:,} B` · `v6-41m-cal` `{hs['v6_41m_cal_bytes']:,} B` (`skip={hs['v6_41m_cal_skip_pct']:.2f}%`, `{hs['v6_41m_cal_tokens']:,}` tok) · "
+            f"`{m['id']}` **`{hs['stem_v1_bytes']:,} B`** (`skip={hs['stem_v1_skip_pct']:.2f}%`, `{hs['stem_v1_tokens']:,}` tok) · oracle `{hs['oracle_hybrid_bytes']:,} B`.",
+            f"- Breakeven vs `v6-41m-cal` (extra model+vocab+manifest overhead = `{hs['stem_overhead_bytes']:,} B` / `{oh_mb:.2f} MB`): "
+            f"pure `{m['id']}` (`+{hs['gain_vs_v6_bpb']:.4f} bpb`) → **`{hs['breakeven_raw_mb_vs_v6']:.2f} MB` (`{be_mib:.1f} MiB`)** raw STEM; "
+            f"oracle hybrid (`+{hs['oracle_gain_vs_v6_bpb']:.4f} bpb`) → **`{hs['oracle_breakeven_raw_mb_vs_v6']:.2f} MB` (`{obe_mib:.1f} MiB`)** raw STEM.",
+        ])
+        if hs.get("note"):
+            lines.extend(["", f"> *Caveat: {hs['note']}"])
+
+        if rv:
+            lines.extend([
+                "",
+                f"### 7b. Reverse Cross-Domain Fiction Check (`{rv['chapters']}` ch, `{rv['raw_bytes']:,} B` raw)",
+                "",
+                "| Codec / Model | Vault Bytes | `bpb` | Skip % | Delta vs `v6-41m-cal` |",
+                "| --- | ---: | ---: | ---: | ---: |",
+                f"| `zstd-dict` | `{rv['zstd_dict_bytes']:,}` | `{rv['zstd_dict_bpb']:.4f}` | — | `{rv['zstd_dict_bpb']-rv['v6_41m_cal_bpb']:+.4f} bpb` |",
+                f"| `plm-mixed-v6-41m-cal` | `{rv['v6_41m_cal_bytes']:,}` | **`{rv['v6_41m_cal_bpb']:.4f}`** | `{rv['v6_41m_cal_skip_pct']:.2f}%` | baseline |",
+                f"| `{m['id']}` | `{rv['stem_v1_bytes']:,}` | `{rv['stem_v1_bpb']:.4f}` | `{rv['stem_v1_skip_pct']:.2f}%` | `{rv['penalty_vs_v6_bpb']:+.4f} bpb` |",
+            ])
+
+        if mv:
+            lines.extend([
+                "",
+                "### 7c. Mixed Multi-Model Vault Smoke Test (`shardstow-usb`, `v6` + `stem` + `zstd-dict`)",
+                "",
+                "| Operation | Mode | Wall Time | Peak RSS | Result |",
+                "| --- | --- | ---: | ---: | --- |",
+                f"| `export 1 --fmt epub` | SIMD `B=16, T=8` | `{mv['simd_b16_t8']['sec']:.3f} s` | `{mv['simd_b16_t8']['peak_rss_mib']:.1f} MiB` | `sha256={mv['content_sha256'][:16]}…` |",
+                f"| `export 1 --fmt epub` | SIMD `B=4, T=4` | `{mv['simd_b4_t4']['sec']:.3f} s` | `{mv['simd_b4_t4']['peak_rss_mib']:.1f} MiB` | bit-exact match |",
+                f"| `export 1 --fmt epub` | `force-scalar` `B=4, T=4` | `{mv['scalar_b4_t4']['sec']:.3f} s` | `{mv['scalar_b4_t4']['peak_rss_mib']:.1f} MiB` | bit-exact match |",
+                f"| `verify` | SIMD (`unpack_stream` + CRC32) | `{mv['verify_ok']['sec']:.3f} s` | `{mv['verify_ok']['peak_rss_mib']:.1f} MiB` | `verified_frames: {mv['verify_ok']['frames']}` |",
+                f"| `verify` (unknown `manifest_id`) | SIMD | — | `{mv['verify_unknown_manifest_peak_rss_mib']:.1f} MiB` | `rc={mv['verify_unknown_manifest_rc']}` (clean error, zero weights loaded) |",
+                "",
+                f"- Full inner-content SHA-256 across all 3 exports: `{mv['content_sha256']}`.",
+            ])
+
+    lines.append("")
     out_path.write_text("\n".join(lines), encoding="utf-8")
 
 

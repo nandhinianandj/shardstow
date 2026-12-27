@@ -5,7 +5,7 @@
 //! head-major INT8 KV caches (Decision D3, Spec v1.0 Section 5).
 
 use std::cell::UnsafeCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -843,6 +843,13 @@ enum ModelSource {
         files: Arc<Mutex<Option<(File, File, File)>>>,
         cell: Arc<OnceLock<Result<(Arc<PlmModel>, u64), String>>>,
     },
+    Multi(Arc<HashMap<u64, ModelSource>>),
+}
+
+fn dir_has_plm_assets(dir: &Path) -> bool {
+    dir.join("model.bin").is_file()
+        && dir.join("vocab_bytes.bin").is_file()
+        && dir.join("model_manifest.json").is_file()
 }
 
 /// Adaptive generation-based barrier: spins briefly for lock-free zero-syscall handoff on
@@ -1713,12 +1720,94 @@ impl IlogsIntCodec {
         }
     }
 
+    /// Construct a multi-model codec routing frames by `manifest_id` (zero wire-format changes).
+    pub fn with_models(models: impl IntoIterator<Item = (u64, Arc<PlmModel>)>) -> Self {
+        let mut map = HashMap::new();
+        for (id, model) in models {
+            map.insert(id, ModelSource::Loaded(model, id));
+        }
+        match map.len() {
+            0 => Self::new_unloaded(),
+            1 => {
+                let (_, single) = map.into_iter().next().unwrap();
+                Self { source: single }
+            }
+            _ => Self {
+                source: ModelSource::Multi(Arc::new(map)),
+            },
+        }
+    }
+
     pub fn lazy_from_dir(dir: PathBuf) -> Self {
         Self {
             source: ModelSource::Lazy {
                 dir,
                 cell: Arc::new(OnceLock::new()),
             },
+        }
+    }
+
+    /// Discover the primary model at `root/` plus any additional pinned models under
+    /// `root/models/<name>/` (each containing `model.bin`, `vocab_bytes.bin`, `model_manifest.json`).
+    /// Only reads the ~1 KB `model_manifest.json` files at startup when multiple models exist;
+    /// `model.bin` weights remain strictly lazy-loaded per `manifest_id` on first decode.
+    pub fn lazy_from_dir_with_extras(root: PathBuf) -> Self {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        if dir_has_plm_assets(&root) {
+            dirs.push(root.clone());
+        }
+        let models_dir = root.join("models");
+        if let Ok(entries) = std::fs::read_dir(&models_dir) {
+            let mut subdirs: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|ent| ent.path()))
+                .filter(|p| p.is_dir() && dir_has_plm_assets(p))
+                .collect();
+            subdirs.sort();
+            dirs.extend(subdirs);
+        }
+        match dirs.len() {
+            0 => Self::new_unloaded(),
+            1 => Self::lazy_from_dir(dirs.into_iter().next().unwrap()),
+            _ => {
+                let mut map: HashMap<u64, ModelSource> = HashMap::with_capacity(dirs.len());
+                for dir in dirs {
+                    let Ok(manifest_raw) = std::fs::read(dir.join("model_manifest.json")) else {
+                        continue;
+                    };
+                    let mid = manifest_id_from_bytes(&manifest_raw);
+                    map.entry(mid).or_insert_with(|| ModelSource::Lazy {
+                        dir,
+                        cell: Arc::new(OnceLock::new()),
+                    });
+                }
+                match map.len() {
+                    0 => Self::new_unloaded(),
+                    1 => {
+                        let (_, single) = map.into_iter().next().unwrap();
+                        Self { source: single }
+                    }
+                    _ => Self {
+                        source: ModelSource::Multi(Arc::new(map)),
+                    },
+                }
+            }
+        }
+    }
+
+    /// Return sorted `manifest_id`s already indexed (without loading lazy `model.bin` weights).
+    pub fn registered_manifest_ids(&self) -> Vec<u64> {
+        match &self.source {
+            ModelSource::Unloaded => Vec::new(),
+            ModelSource::Loaded(_, id) => vec![*id],
+            ModelSource::Lazy { cell, .. } | ModelSource::LazyFiles { cell, .. } => cell
+                .get()
+                .and_then(|r| r.as_ref().ok().map(|(_, id)| vec![*id]))
+                .unwrap_or_default(),
+            ModelSource::Multi(map) => {
+                let mut ids: Vec<u64> = map.keys().copied().collect();
+                ids.sort_unstable();
+                ids
+            }
         }
     }
 
@@ -1733,12 +1822,14 @@ impl IlogsIntCodec {
         }
     }
 
-    fn resolve_model(&self) -> Result<(Arc<PlmModel>, u64), CodecError> {
-        match &self.source {
-            ModelSource::Unloaded => Err(CodecError::NotImplemented(
-                "codec-ilogs requires loaded PLM1/PLM2 model.bin + vocab_bytes.bin",
-            )),
-            ModelSource::Loaded(m, id) => Ok((Arc::clone(m), *id)),
+    fn resolve_entry(source: &ModelSource, manifest_id: u64) -> Result<Arc<PlmModel>, CodecError> {
+        let (model, expected_id) = match source {
+            ModelSource::Unloaded => {
+                return Err(CodecError::NotImplemented(
+                    "codec-ilogs requires loaded PLM1/PLM2 model.bin + vocab_bytes.bin",
+                ));
+            }
+            ModelSource::Loaded(m, id) => (Arc::clone(m), *id),
             ModelSource::Lazy { dir, cell } => {
                 let res = cell.get_or_init(|| {
                     let model = PlmModel::from_dir(dir).map_err(|e| e.to_string())?;
@@ -1748,8 +1839,8 @@ impl IlogsIntCodec {
                     Ok((Arc::new(model), mid))
                 });
                 match res {
-                    Ok((m, id)) => Ok((Arc::clone(m), *id)),
-                    Err(e) => Err(CodecError::Decompress(e.clone())),
+                    Ok((m, id)) => (Arc::clone(m), *id),
+                    Err(e) => return Err(CodecError::Decompress(e.clone())),
                 }
             }
             ModelSource::LazyFiles { files, cell } => {
@@ -1777,22 +1868,39 @@ impl IlogsIntCodec {
                     Ok((Arc::new(model), mid))
                 });
                 match res {
-                    Ok((m, id)) => Ok((Arc::clone(m), *id)),
-                    Err(e) => Err(CodecError::Decompress(e.clone())),
+                    Ok((m, id)) => (Arc::clone(m), *id),
+                    Err(e) => return Err(CodecError::Decompress(e.clone())),
                 }
             }
-        }
-    }
-
-    /// Decode a `PLM1`/`PLM2` frame payload synchronously, returning `(decoded_bytes, skipped_tokens)`.
-    pub fn decode_payload_sync(&self, payload: &[u8], manifest_id: u64) -> Result<(Vec<u8>, usize), CodecError> {
-        let (model, expected_id) = self.resolve_model()?;
+            ModelSource::Multi(map) => {
+                let Some(entry) = map.get(&manifest_id) else {
+                    let mut avail: Vec<String> =
+                        map.keys().map(|k| format!("{k:#018x}")).collect();
+                    avail.sort();
+                    return Err(CodecError::Decompress(format!(
+                        "no PLM model registered for manifest_id {manifest_id:#018x} (available: [{}])",
+                        avail.join(", ")
+                    )));
+                };
+                return Self::resolve_entry(entry, manifest_id);
+            }
+        };
         if expected_id != manifest_id {
             return Err(CodecError::ManifestMismatch {
                 expected: expected_id,
                 actual: manifest_id,
             });
         }
+        Ok(model)
+    }
+
+    fn resolve_model_for(&self, manifest_id: u64) -> Result<Arc<PlmModel>, CodecError> {
+        Self::resolve_entry(&self.source, manifest_id)
+    }
+
+    /// Decode a `PLM1`/`PLM2` frame payload synchronously, returning `(decoded_bytes, skipped_tokens)`.
+    pub fn decode_payload_sync(&self, payload: &[u8], manifest_id: u64) -> Result<(Vec<u8>, usize), CodecError> {
+        let model = self.resolve_model_for(manifest_id)?;
         if payload.len() < 4 {
             return Err(CodecError::InvalidPayload("PLM frame payload < 4 bytes".into()));
         }
@@ -1824,8 +1932,13 @@ impl IlogsIntCodec {
         max_threads: usize,
         on_progress: Option<&mut dyn FnMut(DecodeProgress) -> bool>,
     ) -> Vec<Result<(Vec<u8>, usize), CodecError>> {
-        let (model, expected_id) = match self.resolve_model() {
-            Ok(pair) => pair,
+        let model = match self.resolve_model_for(manifest_id) {
+            Ok(m) => m,
+            Err(CodecError::ManifestMismatch { expected, actual }) => {
+                return (0..items.len())
+                    .map(|_| Err(CodecError::ManifestMismatch { expected, actual }))
+                    .collect();
+            }
             Err(err) => {
                 let msg = err.to_string();
                 return (0..items.len())
@@ -1833,16 +1946,6 @@ impl IlogsIntCodec {
                     .collect();
             }
         };
-        if expected_id != manifest_id {
-            return (0..items.len())
-                .map(|_| {
-                    Err(CodecError::ManifestMismatch {
-                        expected: expected_id,
-                        actual: manifest_id,
-                    })
-                })
-                .collect();
-        }
         decode_batch_with_model(&model, items, batch_size, max_threads, on_progress)
     }
 }
@@ -1901,17 +2004,10 @@ impl ColdCodec for IlogsIntCodec {
         manifest_id: u64,
         _expected_len: u32,
     ) -> BoxStream<'static, Result<Bytes, CodecError>> {
-        let (model, expected_id) = match self.resolve_model() {
-            Ok(pair) => pair,
+        let model = match self.resolve_model_for(manifest_id) {
+            Ok(m) => m,
             Err(err) => return Box::pin(stream::once(async move { Err(err) })),
         };
-        if expected_id != manifest_id {
-            let err = CodecError::ManifestMismatch {
-                expected: expected_id,
-                actual: manifest_id,
-            };
-            return Box::pin(stream::once(async move { Err(err) }));
-        }
         if payload.len() < 4 {
             return Box::pin(stream::once(async {
                 Err(CodecError::InvalidPayload("PLM frame payload < 4 bytes".into()))

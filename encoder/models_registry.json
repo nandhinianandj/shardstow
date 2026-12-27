@@ -535,15 +535,42 @@
         "all_bit_exact": true,
         "barrier": "adaptive short-spin + Condvar park, fused gate+up+silu (8 fewer barriers/token)",
         "results": {
-          "B4_T1": {"sec": 65.017, "kbps": 6.53},
-          "B4_T2": {"sec": 33.239, "kbps": 12.78},
-          "B4_T4": {"sec": 21.303, "kbps": 19.94},
-          "B4_T8": {"sec": 20.241, "kbps": 20.98},
-          "B8_T4": {"sec": 18.583, "kbps": 22.85},
-          "B8_T8": {"sec": 15.856, "kbps": 26.79},
-          "B12_T8": {"sec": 15.596, "kbps": 27.23},
-          "B16_T8": {"sec": 14.529, "kbps": 29.23},
-          "B24_T8": {"sec": 14.032, "kbps": 30.27}
+          "B4_T1": {
+            "sec": 65.017,
+            "kbps": 6.53
+          },
+          "B4_T2": {
+            "sec": 33.239,
+            "kbps": 12.78
+          },
+          "B4_T4": {
+            "sec": 21.303,
+            "kbps": 19.94
+          },
+          "B4_T8": {
+            "sec": 20.241,
+            "kbps": 20.98
+          },
+          "B8_T4": {
+            "sec": 18.583,
+            "kbps": 22.85
+          },
+          "B8_T8": {
+            "sec": 15.856,
+            "kbps": 26.79
+          },
+          "B12_T8": {
+            "sec": 15.596,
+            "kbps": 27.23
+          },
+          "B16_T8": {
+            "sec": 14.529,
+            "kbps": 29.23
+          },
+          "B24_T8": {
+            "sec": 14.032,
+            "kbps": 30.27
+          }
         }
       },
       "eval_full_syncthing": {
@@ -596,6 +623,157 @@
           "txt": 1.78
         },
         "note": "Trained on 955 unzipped books (551.8 MB) from the same syncthing/ebooks root (~16% in-distribution; 20 zero-overlap held-out books scored 1.4129 bpb)."
+      }
+    },
+    {
+      "id": "plm-stem-v1-41m",
+      "plm_version": 2,
+      "git_tag": "v0.0.17",
+      "git_rev": "v0.0.16-2-ga639c23-dirty",
+      "recorded_at_utc": "2026-12-27T15:16:17Z",
+      "manifest_id": "0xc73257b40470c28a",
+      "model_bytes": 49740096,
+      "model_sha256_prefix": "996a45782e678d90",
+      "params": 40904192,
+      "architecture": {
+        "vocab_size": 16384,
+        "d_model": 512,
+        "n_layers": 8,
+        "n_heads": 8,
+        "n_kv_heads": 2,
+        "d_ff": 1536,
+        "max_seq_len": 512,
+        "residual": "int16"
+      },
+      "calibration": {
+        "calib_int8_nll": 3.7869,
+        "logit_shift": 10,
+        "logit_span_p995": 28.3636,
+        "plm_version": 2,
+        "res_real_full_scale": 398.366,
+        "res_scale": 0.012158
+      },
+      "training": {
+        "corpus": "encoder/artifacts/corpus_stem_v1/train_stem.md",
+        "train_bytes": 620000000,
+        "steps": 8000,
+        "batch_size": 8,
+        "grad_accum": 2,
+        "lr": 0.001,
+        "weight_decay": 0.05,
+        "elapsed_sec": 1861.6,
+        "best_step": 6000,
+        "best_val_loss": 3.1678,
+        "bytes_per_token": 3.85,
+        "vocab_bytes_sha256_prefix": "27e7528cdae1e5e9",
+        "fresh_tokenizer": true
+      },
+      "eval_ptq_gap_heldout_stem_16ch": {
+        "n_chunks": 16,
+        "fp_nll": 3.7908,
+        "int8_nll": 3.9199,
+        "gap_nats": 0.1291
+      },
+      "eval_heldout_stem_60ch": {
+        "chapters": 60,
+        "raw_bytes": 753759,
+        "zstd_dict_bytes": 192717,
+        "zstd_dict_bpb": 2.0454,
+        "v6_41m_cal_bytes": 198118,
+        "v6_41m_cal_bpb": 2.1027,
+        "v6_41m_cal_skip_pct": 16.2,
+        "v6_41m_cal_tokens": 232744,
+        "v6_41m_cal_skipped": 37699,
+        "stem_v1_bytes": 133573,
+        "stem_v1_bpb": 1.4177,
+        "stem_v1_skip_pct": 10.06,
+        "stem_v1_tokens": 195214,
+        "stem_v1_skipped": 19633,
+        "oracle_hybrid_bytes": 132275,
+        "oracle_hybrid_bpb": 1.4039,
+        "oracle_split": {
+          "stem": 56,
+          "v6": 0,
+          "zstd": 4
+        },
+        "per_domain": {
+          "doab": {
+            "raw_bytes": 147482,
+            "zstd_bpb": 1.7964,
+            "v6_bpb": 1.9337,
+            "stem_bpb": 1.2741,
+            "oracle_bpb": 1.2735,
+            "oracle_pick": { "stem": 9, "v6": 0, "zstd": 1 }
+          },
+          "pressbooks": {
+            "raw_bytes": 58755,
+            "zstd_bpb": 2.0545,
+            "v6_bpb": 1.9055,
+            "stem_bpb": 1.4756,
+            "oracle_bpb": 1.4195,
+            "oracle_pick": { "stem": 9, "v6": 0, "zstd": 1 }
+          },
+          "arxiv": {
+            "raw_bytes": 201532,
+            "zstd_bpb": 1.8852,
+            "v6_bpb": 2.3972,
+            "stem_bpb": 1.4236,
+            "oracle_bpb": 1.4236,
+            "oracle_pick": { "stem": 10, "v6": 0, "zstd": 0 }
+          },
+          "pes2o": {
+            "raw_bytes": 163727,
+            "zstd_bpb": 1.753,
+            "v6_bpb": 1.9957,
+            "stem_bpb": 1.401,
+            "oracle_bpb": 1.3582,
+            "oracle_pick": { "stem": 8, "v6": 0, "zstd": 2 }
+          },
+          "stackexchange": {
+            "raw_bytes": 65632,
+            "zstd_bpb": 2.7877,
+            "v6_bpb": 1.9545,
+            "stem_bpb": 1.5423,
+            "oracle_bpb": 1.5423,
+            "oracle_pick": { "stem": 10, "v6": 0, "zstd": 0 }
+          },
+          "wikimedia": {
+            "raw_bytes": 116631,
+            "zstd_bpb": 2.6252,
+            "v6_bpb": 2.1407,
+            "stem_bpb": 1.5131,
+            "oracle_bpb": 1.5131,
+            "oracle_pick": { "stem": 10, "v6": 0, "zstd": 0 }
+          }
+        },
+        "stem_overhead_bytes": 49871776,
+        "gain_vs_v6_bpb": 0.685,
+        "breakeven_raw_mb_vs_v6": 582.44,
+        "oracle_gain_vs_v6_bpb": 0.6988,
+        "oracle_breakeven_raw_mb_vs_v6": 570.94,
+        "note": "zstd-dict trained its 112 KiB dictionary on the 60 held-out chapters themselves (slightly optimistic baseline)."
+      },
+      "eval_reverse_fiction_30ch": {
+        "chapters": 30,
+        "raw_bytes": 590429,
+        "zstd_dict_bytes": 165013,
+        "zstd_dict_bpb": 2.2358,
+        "v6_41m_cal_bytes": 110566,
+        "v6_41m_cal_bpb": 1.4981,
+        "v6_41m_cal_skip_pct": 4.88,
+        "stem_v1_bytes": 143899,
+        "stem_v1_bpb": 1.9498,
+        "stem_v1_skip_pct": 4.98,
+        "penalty_vs_v6_bpb": 0.4516
+      },
+      "mixed_vault_smoke": {
+        "content_sha256": "67f54a161c41f707c23e7190b37f70335d6cb37439eec28975c90952bf8ca598",
+        "simd_b16_t8": { "sec": 7.571, "peak_rss_mib": 153.4 },
+        "simd_b4_t4": { "sec": 8.027, "peak_rss_mib": 153.8 },
+        "scalar_b4_t4": { "sec": 47.533, "peak_rss_mib": 153.3 },
+        "verify_ok": { "frames": 10, "sec": 57.126, "peak_rss_mib": 150.6 },
+        "verify_unknown_manifest_rc": 1,
+        "verify_unknown_manifest_peak_rss_mib": 14.6
       }
     }
   ]

@@ -83,3 +83,68 @@ fn golden_plm1_and_plm2_decode_bit_exact() {
         include_bytes!("golden/plm2_frames.bin"),
     );
 }
+
+#[test]
+fn multi_model_routes_by_manifest_id_and_rejects_unknown() {
+    use shardstow_core::manifest_id_from_bytes;
+
+    let m1_bytes = include_bytes!("golden/plm1_model.bin");
+    let v1_bytes = include_bytes!("golden/plm1_vocab.bin");
+    let f1 = parse_frames(include_bytes!("golden/plm1_frames.bin"));
+    let m2_bytes = include_bytes!("golden/plm2_model.bin");
+    let v2_bytes = include_bytes!("golden/plm2_vocab.bin");
+    let f2 = parse_frames(include_bytes!("golden/plm2_frames.bin"));
+
+    let id1 = 0x1111_1111_1111_1111u64;
+    let id2 = 0x2222_2222_2222_2222u64;
+    let m1 = Arc::new(PlmModel::from_bytes(m1_bytes, v1_bytes).unwrap());
+    let m2 = Arc::new(PlmModel::from_bytes(m2_bytes, v2_bytes).unwrap());
+    let codec = IlogsIntCodec::with_models([(id1, m1), (id2, m2)]);
+    assert_eq!(codec.registered_manifest_ids(), vec![id1, id2]);
+
+    for (label, id, items) in [("plm1", id1, &f1), ("plm2", id2, &f2)] {
+        let out = codec.decode_batch_sync(items, id, 4, 2);
+        let mut all = Vec::new();
+        let mut skip = 0usize;
+        for r in out {
+            let (b, sk) = r.unwrap();
+            all.extend_from_slice(&b);
+            skip += sk;
+        }
+        assert_eq!(skip, EXPECTED_SKIPPED, "{label} multi skip");
+        assert_eq!(sha256_hex(&all), EXPECTED_SHA256, "{label} multi SHA-256");
+    }
+    assert!(codec.decode_payload_sync(&f1[0].0, 0x9999).is_err());
+
+    // Verify lazy discovery from `<root>/model.bin` + `<root>/models/plm2/model.bin`.
+    let tmp = std::env::temp_dir().join(format!("shardstow_multimodel_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let extra = tmp.join("models").join("plm2");
+    std::fs::create_dir_all(&extra).unwrap();
+    let man1 = br#"{"name":"plm1-golden"}"#;
+    let man2 = br#"{"name":"plm2-golden"}"#;
+    std::fs::write(tmp.join("model.bin"), m1_bytes).unwrap();
+    std::fs::write(tmp.join("vocab_bytes.bin"), v1_bytes).unwrap();
+    std::fs::write(tmp.join("model_manifest.json"), man1).unwrap();
+    std::fs::write(extra.join("model.bin"), m2_bytes).unwrap();
+    std::fs::write(extra.join("vocab_bytes.bin"), v2_bytes).unwrap();
+    std::fs::write(extra.join("model_manifest.json"), man2).unwrap();
+
+    let lazy = IlogsIntCodec::lazy_from_dir_with_extras(tmp.clone());
+    let lid1 = manifest_id_from_bytes(man1);
+    let lid2 = manifest_id_from_bytes(man2);
+    let mut expected_ids = vec![lid1, lid2];
+    expected_ids.sort_unstable();
+    assert_eq!(lazy.registered_manifest_ids(), expected_ids);
+    let mut all1 = Vec::new();
+    for (p, _) in &f1 {
+        all1.extend_from_slice(&lazy.decode_payload_sync(p, lid1).unwrap().0);
+    }
+    assert_eq!(sha256_hex(&all1), EXPECTED_SHA256);
+    let mut all2 = Vec::new();
+    for (p, _) in &f2 {
+        all2.extend_from_slice(&lazy.decode_payload_sync(p, lid2).unwrap().0);
+    }
+    assert_eq!(sha256_hex(&all2), EXPECTED_SHA256);
+    let _ = std::fs::remove_dir_all(&tmp);
+}

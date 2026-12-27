@@ -301,6 +301,9 @@ def main() -> int:
     seed_path.write_text(json.dumps(seed, indent=2) + "\n", encoding="utf-8")
     bpb = (offset * 8.0) / max(1, raw_total)
     print(f"[pack_vault] codec={args.codec} frames={len(chapters_out)} raw={raw_total:,}B vault={offset:,}B ({bpb:.4f} bpb)")
+    if args.codec in ("ilogs-qwen3", "hybrid"):
+        skip_pct = (100.0 * stats["skipped"]) / max(1, stats["tokens"])
+        print(f"[pack_vault] tokens={stats['tokens']:,} skipped={stats['skipped']:,} skip={skip_pct:.2f}%")
     if args.codec == "hybrid":
         print(f"[pack_vault] hybrid_split={fallback_counts}")
     if args.record_eval and args.model_dir is not None:

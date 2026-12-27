@@ -93,3 +93,46 @@ Barrier / fusion: adaptive short-spin + Condvar park, fused gate+up+silu (8 fewe
 | Build time | `15,609 ms` | **`164 ms`** | **`95×` faster** |
 | File size | `73 MB` | **`17 MB`** | **`4.3×` smaller** |
 | Cold `search` (`x86_64`) | `33 ms` *(v1 eager)* | **`5 ms`** | **`6.6×` faster** |
+
+## 7. Domain-Specialized Model — `plm-stem-v1-41m` (`v0.0.17`, `PLM2`, `CDF-24`)
+
+- Manifest ID: `0xc73257b40470c28a` · Params: `40.90M` · `model.bin`: `49,740,096 B` (`49.74 MB`) · Fresh `vocab=16384` SHA-256 prefix: `27e7528cdae1e5e9` (`3.85 B/tok`).
+- Training / PTQ: `best_step=6000`, `best_val_loss=3.1678`, `calib_int8_nll=3.7869`, `logit_shift=10`, `res_real_full_scale=398.366` (`res_scale=0.012158`); apples-to-apples PTQ gap (`16` chunks): **`+0.1291` nats** (`fp=3.7908`, `int8=3.9199`).
+- Status: **No public redistributable STEM vault packed** (held pending per-document licensing review across arXiv/DOAB/peS2o/StackExchange).
+
+### 7a. Per-Domain Held-Out STEM Benchmark (`60` ch, `753,759 B` raw)
+
+| Domain | Raw Bytes | `zstd-dict`* | `v6-41m-cal` | `plm-stem-v1-41m` | Oracle `min(s,v,z)` | Picks (`s/v/z`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `doab` | `147,482` | `1.7964` | `1.9337` | **`1.2741`** | `1.2735` | `9/0/1` |
+| `pressbooks` | `58,755` | `2.0545` | `1.9055` | **`1.4756`** | `1.4195` | `9/0/1` |
+| `arxiv` | `201,532` | `1.8852` | `2.3972` | **`1.4236`** | `1.4236` | `10/0/0` |
+| `pes2o` | `163,727` | `1.7530` | `1.9957` | **`1.4010`** | `1.3582` | `8/0/2` |
+| `stackexchange` | `65,632` | `2.7877` | `1.9545` | **`1.5423`** | `1.5423` | `10/0/0` |
+| `wikimedia` | `116,631` | `2.6252` | `2.1407` | **`1.5131`** | `1.5131` | `10/0/0` |
+| **OVERALL** | **`753,759`** | **`2.0454`** | **`2.1027`** | **`1.4177`** | **`1.4039`** | **`56/0/4`** |
+
+- Compressed bytes: `zstd-dict` `192,717 B` · `v6-41m-cal` `198,118 B` (`skip=16.20%`, `232,744` tok) · `plm-stem-v1-41m` **`133,573 B`** (`skip=10.06%`, `195,214` tok) · oracle `132,275 B`.
+- Breakeven vs `v6-41m-cal` (extra model+vocab+manifest overhead = `49,871,776 B` / `49.87 MB`): pure `plm-stem-v1-41m` (`+0.6850 bpb`) → **`582.44 MB` (`555.5 MiB`)** raw STEM; oracle hybrid (`+0.6988 bpb`) → **`570.94 MB` (`544.5 MiB`)** raw STEM.
+
+> *Caveat: zstd-dict trained its 112 KiB dictionary on the 60 held-out chapters themselves (slightly optimistic baseline).
+
+### 7b. Reverse Cross-Domain Fiction Check (`30` ch, `590,429 B` raw)
+
+| Codec / Model | Vault Bytes | `bpb` | Skip % | Delta vs `v6-41m-cal` |
+| --- | ---: | ---: | ---: | ---: |
+| `zstd-dict` | `165,013` | `2.2358` | — | `+0.7377 bpb` |
+| `plm-mixed-v6-41m-cal` | `110,566` | **`1.4981`** | `4.88%` | baseline |
+| `plm-stem-v1-41m` | `143,899` | `1.9498` | `4.98%` | `+0.4516 bpb` |
+
+### 7c. Mixed Multi-Model Vault Smoke Test (`shardstow-usb`, `v6` + `stem` + `zstd-dict`)
+
+| Operation | Mode | Wall Time | Peak RSS | Result |
+| --- | --- | ---: | ---: | --- |
+| `export 1 --fmt epub` | SIMD `B=16, T=8` | `7.571 s` | `153.4 MiB` | `sha256=67f54a161c41f707…` |
+| `export 1 --fmt epub` | SIMD `B=4, T=4` | `8.027 s` | `153.8 MiB` | bit-exact match |
+| `export 1 --fmt epub` | `force-scalar` `B=4, T=4` | `47.533 s` | `153.3 MiB` | bit-exact match |
+| `verify` | SIMD (`unpack_stream` + CRC32) | `57.126 s` | `150.6 MiB` | `verified_frames: 10` |
+| `verify` (unknown `manifest_id`) | SIMD | — | `14.6 MiB` | `rc=1` (clean error, zero weights loaded) |
+
+- Full inner-content SHA-256 across all 3 exports: `67f54a161c41f707c23e7190b37f70335d6cb37439eec28975c90952bf8ca598`.

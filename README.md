@@ -8,14 +8,19 @@ ShardStow packs large EPUB/PDF/MOBI/TXT libraries onto commodity USB drives usin
 
 ---
 
-## Try It in 30 Seconds
+## Try It in One Command
 
 No third-party books are bundled in this repository. [`scripts/fetch-demo.sh`](scripts/fetch-demo.sh) downloads 4 public-domain Project Gutenberg no-images EPUBs (*Frankenstein*, *The Time Machine*, *Flatland*, and Einstein's *Relativity*) directly to your local `demo_vault/` directory (gitignored), ingests them into canonical Markdown, packs an `.nlib` vault, searches, exports `.epub` and `.md`, and verifies every frame's CRC32:
 
 ```bash
-# Auto-detects local PLM weights (falls back cleanly to CPU-only zstd-dict)
-./scripts/fetch-demo.sh
+git clone https://github.com/nandhinianandj/shardstow.git && cd shardstow && ./scripts/fetch-demo.sh
+```
 
+> **Prerequisites:** `git`, `cargo` (Rust), `curl`, `python3`, and Python `zstandard` (or `uv`). Cold clones run in CPU-only `zstd-dict` mode (zero GPU/PyTorch) and compile `shardstow-usb` + `shardstow-server` on the first run (~1–2 min).
+
+Once cloned, you can also pick the mode explicitly:
+
+```bash
 # Force zero-GPU / zero-PyTorch CPU-only zstd-dict mode
 ./scripts/fetch-demo.sh --mode zstd
 
